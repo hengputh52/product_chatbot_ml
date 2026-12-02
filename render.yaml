@@ -7,8 +7,16 @@ services:
     healthCheckPath: /api/v1/health
     autoDeploy: true
     envVars:
+      # LLM for RAG answers (Groq via its OpenAI-compatible API).
       - key: LLM_PROVIDER
-        value: fallback
+        value: openai
+      - key: OPENAI_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: OPENAI_MODEL
+        value: llama-3.1-8b-instant
+      # Set the Groq API key in the Render dashboard (never commit it).
+      - key: OPENAI_API_KEY
+        sync: false
       # Set this in the Render dashboard to your deployed frontend URL(s), comma-separated.
       - key: CORS_ORIGINS
         sync: false
