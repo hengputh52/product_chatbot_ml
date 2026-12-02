@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: catalogsearch-ml
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: LLM_PROVIDER
+        value: fallback
+      # Set this in the Render dashboard to your deployed frontend URL(s), comma-separated.
+      - key: CORS_ORIGINS
+        sync: false

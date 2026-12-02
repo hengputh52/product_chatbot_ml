@@ -71,16 +71,18 @@ class BaseLLMClient(ABC):
 
 
 class OpenAIClient(BaseLLMClient):
-    """Async OpenAI Chat Completions client via httpx."""
+    """Async OpenAI-compatible Chat Completions client via httpx (OpenAI, Groq, Gemini, etc.)."""
 
     def __init__(
         self,
         api_key: str = config.OPENAI_API_KEY,
         model: str = config.OPENAI_MODEL,
+        base_url: str = config.OPENAI_BASE_URL,
         timeout: float = config.LLM_TIMEOUT_SECONDS,
     ) -> None:
         self.api_key = api_key
         self.model = model
+        self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
     async def generate(
@@ -106,7 +108,7 @@ class OpenAIClient(BaseLLMClient):
         payload = {"model": self.model, "messages": messages, "temperature": 0.2}
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.post(
-                "https://api.openai.com/v1/chat/completions",
+                f"{self.base_url}/chat/completions",
                 headers=headers,
                 json=payload,
             )

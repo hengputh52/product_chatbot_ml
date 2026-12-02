@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -98,9 +96,12 @@ def plot_confusion_matrix(
     y_pred: Sequence[str],
     labels: Sequence[str] = config.INTENT_LABELS,
     title: str = "Intent Classifier Confusion Matrix",
-    ax: plt.Axes | None = None,
-) -> plt.Axes:
+    ax: Any | None = None,
+) -> Any:
     """Plot a seaborn heatmap confusion matrix for intent predictions."""
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
     label_list = list(labels)
     cm = confusion_matrix(list(y_true), list(y_pred), labels=label_list)
     if ax is None:

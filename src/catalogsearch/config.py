@@ -45,6 +45,7 @@ EVALUATION_REPORT_PATH: Path = PROCESSED_DATA_DIR / "evaluation_report.json"
 DATABASE_URL: str = os.getenv("DATABASE_URL", "")
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "ollama").lower()
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
+OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2")

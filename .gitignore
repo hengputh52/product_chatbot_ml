@@ -9,6 +9,10 @@ data/raw/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+!data/processed/indices/
 models/*
 !models/.gitkeep
+!models/latest.json
+!models/intent_classifier_logistic_regression_20261202T063005Z.joblib
+!models/intent_classifier_logistic_regression_20261202T063005Z.json
 logs/

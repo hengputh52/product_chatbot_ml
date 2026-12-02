@@ -1,3 +1,14 @@
+---
+title: Electronic Products Search
+emoji: 🐠
+colorFrom: gray
+colorTo: red
+sdk: docker
+app_port: 8000
+pinned: false
+short_description: Electronic Products AI Assistant
+---
+
 # CatalogSearch
 
 E-commerce search for electronics (phones, laptops, PCs, headphones, chargers, power banks).
