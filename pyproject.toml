@@ -5,7 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "catalogsearch"
 version = "0.1.0"
+description = "ML-routed e-commerce search and RAG platform for electronic devices"
 requires-python = ">=3.11"
+
+[project.scripts]
+load-data = "catalogsearch.data_collection.load_products:main"
+label-queries = "catalogsearch.data_collection.label_queries:main"
+clean-products = "catalogsearch.preprocessing.clean_products:main"
+build-indices = "catalogsearch.training.build_indices:main"
+train = "catalogsearch.training.train_classifier:main"
+evaluate = "catalogsearch.evaluation.evaluate:main"
+serve = "catalogsearch.deployment.api:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

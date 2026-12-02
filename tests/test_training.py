@@ -1,0 +1,97 @@
+"""Unit tests for intent classifier training, versioning, and search index building."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from catalogsearch.data_collection.label_queries import load_intent_dataset
+from catalogsearch.preprocessing.clean_products import clean_product_record
+from catalogsearch.training.build_indices import build_indices_in_memory
+from catalogsearch.training.train_classifier import (
+    load_latest_model,
+    save_model_artifact,
+    train_and_compare_models,
+    tune_classifier,
+)
+
+
+def test_train_and_compare_models_runs_all_three_families():
+    df = load_intent_dataset()
+    out = train_and_compare_models(df)
+    comp = out["comparison"]
+
+    assert set(comp["model"]) == {"logistic_regression", "svm", "random_forest"}
+    assert out["best_model_name"] in {"logistic_regression", "svm", "random_forest"}
+    # Classifier should easily clear 80% F1 on electronics search vs info queries
+    assert float(comp["test_f1_macro"].max()) >= 0.80
+
+
+def test_tune_and_save_versioned_model(tmp_path: Path):
+    df = load_intent_dataset()
+    out = train_and_compare_models(df, model_names=("logistic_regression",))
+    split = out["split"]
+    tuned, info = tune_classifier(split["X_train"], split["y_train"], model_name="logistic_regression")
+    assert "best_params" in info
+
+    saved_path = save_model_artifact(tuned, model_name="logistic_regression", metrics=info, models_dir=tmp_path)
+    assert saved_path.exists()
+    assert (tmp_path / "latest.json").exists()
+
+    loaded_model, meta = load_latest_model(models_dir=tmp_path)
+    assert meta["model_name"] == "logistic_regression"
+    preds = loaded_model.predict(["iPhone 15 Pro Max", "which laptop is best for coding?"])
+    assert list(preds) == ["search", "info"]
+
+
+def test_build_indices_in_memory():
+    sample_products = [
+        clean_product_record(
+            {
+                "product_id": "p1",
+                "title": "Sony WH-1000XM5 Wireless Noise Cancelling Headphones",
+                "description": "Industry leading ANC over-ear Bluetooth headphones.",
+                "brand": "Sony",
+                "category": "headphones",
+                "price": 279.0,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "p2",
+                "title": "Apple iPhone 15 Pro Max 256GB Titanium",
+                "description": "Flagship smartphone with A17 Pro chip and titanium body.",
+                "brand": "Apple",
+                "category": "smartphone",
+                "price": 1099.0,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "p3",
+                "title": "Anker 65W GaN USB-C Fast Wall Charger",
+                "description": "Compact 3-port GaN charger for laptops and phones.",
+                "brand": "Anker",
+                "category": "charger",
+                "price": 39.99,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "p4",
+                "title": "NOBIS 20000mAh 65W Laptop Power Bank",
+                "description": "High capacity portable battery charger with USB-C PD.",
+                "brand": "NOBIS",
+                "category": "powerbank",
+                "price": 45.0,
+                "source": "test",
+            }
+        ),
+    ]
+    bundle = build_indices_in_memory(sample_products, dense_backend="svd", svd_components=3)
+    assert len(bundle["products"]) == 4
+    assert bundle["tfidf_matrix"].shape[0] == 4
+    assert bundle["dense_embeddings"].shape[0] == 4
+    assert bundle["dense_backend"] in {"svd", "tfidf_dense"}

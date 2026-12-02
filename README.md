@@ -8,6 +8,47 @@ An **ML classifier** decides what each user query needs:
 
 The classifier is the main contribution of the project. The product data is already scraped, so do not write a scraper.
 
+## Architecture
+
+```
+                         ┌──────────────────────────────┐
+                         │         User Query           │
+                         └──────────────┬───────────────┘
+                                        │
+                                        ▼
+                      ┌───────────────────────────────────┐
+                      │  Shared Preprocessing Pipeline    │
+                      │  (normalize, tokenize, stopwords) │
+                      └─────────────────┬─────────────────┘
+                                        │
+                                        ▼
+                      ┌───────────────────────────────────┐
+                      │     ML Intent Classifier (Core)   │
+                      │   TF-IDF + Linguistic Features    │
+                      │  (LogReg / SVM / Random Forest)   │
+                      └────────┬─────────────────┬────────┘
+                               │                 │
+                   intent = "search"         intent = "info"
+                               │                 │
+                               ▼                 ▼
+              ┌─────────────────────────┐  ┌──────────────────────────┐
+              │   Classical & Hybrid IR │  │      RAG Chatbot         │
+              │ TF-IDF · BM25 · Dense · │  │  Dense Retrieval + LLM   │
+              │   Hybrid (Weighted+RRF) │  │  + Grounding Verification│
+              └────────────┬────────────┘  └────────────┬─────────────┘
+                           │                            │
+                           └─────────────┬──────────────┘
+                                         ▼
+                      ┌───────────────────────────────────┐
+                      │  FastAPI (/query) + Monitoring    │
+                      │ (query logs, confidence & drift)  │
+                      └───────────────────────────────────┘
+```
+
+**Pipeline flow**: `data/raw/products.jsonl` → `clean-products` → `build-indices` → `train` (versioned model in `models/`) → `evaluate` → `serve` (FastAPI router + drift monitoring).
+
+New contributors should start with [`notebooks/02_data_analysis.ipynb`](notebooks/02_data_analysis.ipynb) (or `01_data_collection.ipynb` to see the raw schema), then walk sequentially through `03` → `06`.
+
 ## ML workflow
 
 The project follows seven steps. Each step has a folder in `src/catalogsearch/`, and most have a notebook.
@@ -99,17 +140,54 @@ Things to look at in steps 2–3:
 | `db/schema.sql` | `CREATE TABLE products (...)`, using the schema in `context.md`. |
 | `tests/test_*.py` | One test file per step. Use pytest. |
 
-## Setup
+## Setup & Running Each Stage
 
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env
-pytest
 ```
+
+Run the full pipeline stage by stage (via installed console scripts or `python -m`):
+
+```bash
+# 1. Validate / load raw products into PostgreSQL (use --dry-run without a DB)
+python -m catalogsearch.data_collection.load_products --dry-run
+
+# 2. Clean & normalize products into data/processed/
+python -m catalogsearch.preprocessing.clean_products
+
+# 3. Build TF-IDF, BM25, and dense search indices
+python -m catalogsearch.training.build_indices
+
+# 4. Train, compare (LogReg / SVM / RF), tune, and save versioned classifier to models/
+python -m catalogsearch.training.train_classifier
+
+# 5. Evaluate classifier (F1, confusion matrix) and IR methods (nDCG, MAP, MRR)
+python -m catalogsearch.evaluation.evaluate
+
+# 6. Serve FastAPI ML Backend (for your separate frontend repo)
+python -m catalogsearch.deployment.api --host 0.0.0.0 --port 8000 --reload
+# Or with Docker Compose:
+docker compose up --build
+
+# 7. Run unit tests
+pytest -v
+```
+
+Console script equivalents (available after `pip install -e .`): `load-data`, `clean-products`, `build-indices`, `label-queries`, `train`, `evaluate`, `serve`.
+
+## Connecting a Separate Frontend Repo
+
+This repository serves a standalone, CORS-enabled REST API under `/api/v1` with interactive OpenAPI docs at `http://127.0.0.1:8000/docs` and schema export at `/openapi.json`.
+- API contract & TypeScript examples: [`docs/API.md`](docs/API.md)
+- Frontend build prompt, structure & design system (*Rogue One* minimalist electronics theme): [`FRONTEND_CONTEXT.md`](FRONTEND_CONTEXT.md)
 
 ## Adding training data
 
-Add rows to `data/labeled/intent_queries.csv` (`query,label`, with label `search` or `info`), then retrain.
-The 20 seed rows are only a starting point. The product IDs in `relevance_judgments.csv` and
-`benchmark_queries.json` are examples. Replace them with IDs from the real catalog.
+Append new rows to `data/labeled/intent_queries.csv` (`query,label`, with label `search` or `info`) — or use the CLI helper — then retrain:
+
+```bash
+python -m catalogsearch.data_collection.label_queries --query "best usb-c hub for macbook?" --label info
+python -m catalogsearch.training.train_classifier
+```
