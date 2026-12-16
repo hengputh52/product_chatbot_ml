@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
+from collections.abc import AsyncIterator
+import json
 import logging
 import math
 import re
@@ -144,8 +147,54 @@ def format_product_context(products: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# LLM clients (shared HTTP pool, provider tagging, token streaming)
+# ---------------------------------------------------------------------------
+HTTP_MAX_CONNECTIONS = 20
+HTTP_MAX_KEEPALIVE_CONNECTIONS = 10
+_STREAM_CHUNK_RE = re.compile(r"\S+\s*")
+
+_http_client: httpx.AsyncClient | None = None
+_http_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+def get_http_client() -> httpx.AsyncClient:
+    """Return the process-wide pooled AsyncClient (rebuilt if closed or the event loop changed)."""
+    global _http_client, _http_client_loop
+    loop = asyncio.get_running_loop()
+    if _http_client is None or _http_client.is_closed or _http_client_loop is not loop:
+        _http_client = httpx.AsyncClient(
+            limits=httpx.Limits(
+                max_connections=HTTP_MAX_CONNECTIONS,
+                max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS,
+            )
+        )
+        _http_client_loop = loop
+    return _http_client
+
+
+async def close_http_client() -> None:
+    """Close the shared pool (call from the app's shutdown hook)."""
+    global _http_client, _http_client_loop
+    client, loop = _http_client, _http_client_loop
+    _http_client = _http_client_loop = None
+    if client is not None and not client.is_closed and loop is asyncio.get_running_loop():
+        await client.aclose()
+
+
+def _build_messages(query: str, context: str, history: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for turn in history or []:
+        if "role" in turn and "content" in turn:
+            messages.append({"role": str(turn["role"]), "content": str(turn["content"])})
+    messages.append({"role": "user", "content": f"Catalog Context:\n{context}\n\nUser Question: {query}"})
+    return messages
+
+
 class BaseLLMClient(ABC):
     """Abstract async LLM client interface."""
+
+    provider: str = "unknown"
 
     @abstractmethod
     async def generate(
@@ -156,9 +205,33 @@ class BaseLLMClient(ABC):
     ) -> str:
         """Return an answer grounded in the supplied context."""
 
+    async def generate_stream(
+        self,
+        query: str,
+        context: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield the answer in chunks; default implementation splits the full answer by word."""
+        answer = await self.generate(query=query, context=context, history=history)
+        for chunk in _STREAM_CHUNK_RE.findall(answer):
+            yield chunk
 
-class OpenAIClient(BaseLLMClient):
+
+class _HttpLLMClient(BaseLLMClient):
+    """Base for clients that talk HTTP; uses the shared pool unless a client is injected."""
+
+    def __init__(self, timeout: float, http_client: httpx.AsyncClient | None = None) -> None:
+        self.timeout = timeout
+        self._injected_client = http_client
+
+    def _http(self) -> httpx.AsyncClient:
+        return self._injected_client or get_http_client()
+
+
+class OpenAIClient(_HttpLLMClient):
     """Async OpenAI-compatible Chat Completions client via httpx (OpenAI, Groq, Gemini, etc.)."""
+
+    provider = "openai"
 
     def __init__(
         self,
@@ -166,11 +239,23 @@ class OpenAIClient(BaseLLMClient):
         model: str = config.OPENAI_MODEL,
         base_url: str = config.OPENAI_BASE_URL,
         timeout: float = config.LLM_TIMEOUT_SECONDS,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
+        super().__init__(timeout=timeout, http_client=http_client)
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
+
+    def _request(self, query: str, context: str, history: list[dict[str, str]] | None, stream: bool):
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": _build_messages(query, context, history),
+            "temperature": 0.2,
+        }
+        if stream:
+            payload["stream"] = True
+        return {"url": f"{self.base_url}/chat/completions", "headers": headers, "json": payload}
 
     async def generate(
         self,
@@ -178,44 +263,55 @@ class OpenAIClient(BaseLLMClient):
         context: str,
         history: list[dict[str, str]] | None = None,
     ) -> str:
-        messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-        for turn in history or []:
-            if "role" in turn and "content" in turn:
-                messages.append({"role": str(turn["role"]), "content": str(turn["content"])})
-        messages.append(
-            {
-                "role": "user",
-                "content": f"Catalog Context:\n{context}\n\nUser Question: {query}",
-            }
-        )
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {"model": self.model, "messages": messages, "temperature": 0.2}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return str(data["choices"][0]["message"]["content"]).strip()
+        resp = await self._http().post(**self._request(query, context, history, stream=False), timeout=self.timeout)
+        resp.raise_for_status()
+        return str(resp.json()["choices"][0]["message"]["content"]).strip()
+
+    async def generate_stream(
+        self,
+        query: str,
+        context: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        request = self._request(query, context, history, stream=True)
+        async with self._http().stream("POST", timeout=self.timeout, **request) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    delta = json.loads(data)["choices"][0]["delta"].get("content")
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                    continue
+                if delta:
+                    yield str(delta)
 
 
-class OllamaClient(BaseLLMClient):
+class OllamaClient(_HttpLLMClient):
     """Async Ollama /api/chat client via httpx."""
+
+    provider = "ollama"
 
     def __init__(
         self,
         host: str = config.OLLAMA_HOST,
         model: str = config.OLLAMA_MODEL,
         timeout: float = config.LLM_TIMEOUT_SECONDS,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
+        super().__init__(timeout=timeout, http_client=http_client)
         self.host = host.rstrip("/")
         self.model = model
-        self.timeout = timeout
+
+    def _payload(
+        self, query: str, context: str, history: list[dict[str, str]] | None, stream: bool
+    ) -> dict[str, Any]:
+        return {"model": self.model, "messages": _build_messages(query, context, history), "stream": stream}
 
     async def generate(
         self,
@@ -223,26 +319,43 @@ class OllamaClient(BaseLLMClient):
         context: str,
         history: list[dict[str, str]] | None = None,
     ) -> str:
-        messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-        for turn in history or []:
-            if "role" in turn and "content" in turn:
-                messages.append({"role": str(turn["role"]), "content": str(turn["content"])})
-        messages.append(
-            {
-                "role": "user",
-                "content": f"Catalog Context:\n{context}\n\nUser Question: {query}",
-            }
+        resp = await self._http().post(
+            f"{self.host}/api/chat",
+            json=self._payload(query, context, history, stream=False),
+            timeout=self.timeout,
         )
-        payload = {"model": self.model, "messages": messages, "stream": False}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(f"{self.host}/api/chat", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return str(data["message"]["content"]).strip()
+        resp.raise_for_status()
+        return str(resp.json()["message"]["content"]).strip()
+
+    async def generate_stream(
+        self,
+        query: str,
+        context: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        payload = self._payload(query, context, history, stream=True)
+        async with self._http().stream("POST", f"{self.host}/api/chat", json=payload, timeout=self.timeout) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                content = (event.get("message") or {}).get("content")
+                if content:
+                    yield str(content)
+                if event.get("done"):
+                    break
 
 
 class GroundedFallbackClient(BaseLLMClient):
     """Deterministic extractive fallback used when no external LLM server is reachable."""
+
+    provider = "fallback"
 
     async def generate(
         self,
@@ -526,6 +639,8 @@ def _select_llm_client(provider: str | None = None) -> BaseLLMClient:
         return OpenAIClient()
     if selected == "ollama" and config.OLLAMA_HOST:
         return OllamaClient()
+    if selected != "fallback":
+        logger.warning("LLM provider '%s' is not configured; using the grounded extractive fallback.", selected)
     return GroundedFallbackClient()
 
 
@@ -676,6 +791,47 @@ def _retrieve_for_rag(
     return candidates[:top_k]
 
 
+def _json_safe(value: Any) -> Any:
+    """Replace NaN/Infinity (invalid JSON) with None, recursively."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def format_sse(event: dict[str, Any]) -> str:
+    """Serialize a stream event ({'event', 'data'}) into a Server-Sent Events frame."""
+    body = json.dumps(_json_safe(event["data"]), ensure_ascii=False, default=str)
+    return f"event: {event['event']}\ndata: {body}\n\n"
+
+
+def _prepare_rag(
+    query: str,
+    history: list[dict[str, str]] | None,
+    top_k: int,
+    retriever: ProductRetriever | None,
+) -> tuple[list[dict[str, Any]], str]:
+    active_retriever = retriever or get_retriever()
+    products = _retrieve_for_rag(query=query, retriever=active_retriever, top_k=top_k, history=history)
+    return products, format_product_context(products)
+
+
+def _final_fields(
+    answer: str, products: list[dict[str, Any]], query: str, client: BaseLLMClient
+) -> dict[str, Any]:
+    grounding = analyze_grounding(answer, products, query=query)
+    return {
+        "answer": answer,
+        "grounded": grounding["grounded"],
+        "grounding": grounding,
+        "used_fallback": isinstance(client, GroundedFallbackClient),
+        "provider": client.provider,
+    }
+
+
 async def generate_answer(
     query: str,
     history: list[dict[str, str]] | None = None,
@@ -683,25 +839,65 @@ async def generate_answer(
     retriever: ProductRetriever | None = None,
     llm_client: BaseLLMClient | None = None,
 ) -> dict[str, Any]:
-    """Module contract: returns {'answer', 'retrieved_products', 'grounded', 'grounding': {...detail}}."""
-    active_retriever = retriever or get_retriever()
-    retrieved_products = _retrieve_for_rag(
-        query=query, retriever=active_retriever, top_k=top_k, history=history
-    )
-    context = format_product_context(retrieved_products)
+    """Module contract: returns {'answer', 'retrieved_products', 'grounded', 'grounding': {...},
+    'used_fallback': bool, 'provider': str}."""
+    products, context = _prepare_rag(query, history, top_k, retriever)
 
     client = llm_client or _select_llm_client()
     try:
         answer = await client.generate(query=query, context=context, history=history)
+        if not answer.strip():
+            raise ValueError("LLM returned an empty answer")
     except Exception as exc:
-        logger.warning("LLM provider failed (%s); falling back to grounded extractive summary.", exc)
-        fallback = GroundedFallbackClient()
-        answer = await fallback.generate(query=query, context=context, history=history)
+        if isinstance(client, GroundedFallbackClient):
+            raise
+        logger.warning(
+            "LLM provider '%s' failed (%s); falling back to grounded extractive summary.", client.provider, exc
+        )
+        client = GroundedFallbackClient()
+        answer = await client.generate(query=query, context=context, history=history)
 
-    grounding = analyze_grounding(answer, retrieved_products, query=query)
-    return {
-        "answer": answer,
-        "retrieved_products": retrieved_products,
-        "grounded": grounding["grounded"],
-        "grounding": grounding,
-    }
+    return {"retrieved_products": products, **_final_fields(answer, products, query, client)}
+
+
+async def generate_answer_stream(
+    query: str,
+    history: list[dict[str, str]] | None = None,
+    top_k: int = config.RAG_TOP_K,
+    retriever: ProductRetriever | None = None,
+    llm_client: BaseLLMClient | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Stream a grounded answer as events: `products`, then `token`*, then `done`.
+
+    If the LLM fails (even mid-stream) a `fallback` event is emitted - clients must discard any
+    text received so far - followed by the extractive fallback answer as `token` events.
+    Each event is {'event': str, 'data': dict}; use `format_sse()` to serialize for HTTP.
+    """
+    products, context = _prepare_rag(query, history, top_k, retriever)
+    yield {"event": "products", "data": {"retrieved_products": products}}
+
+    client = llm_client or _select_llm_client()
+    parts: list[str] = []
+    try:
+        async for chunk in client.generate_stream(query=query, context=context, history=history):
+            parts.append(chunk)
+            yield {"event": "token", "data": {"text": chunk}}
+        if not "".join(parts).strip():
+            raise ValueError("LLM returned an empty answer")
+    except Exception as exc:
+        if isinstance(client, GroundedFallbackClient):
+            raise
+        logger.warning(
+            "LLM provider '%s' failed while streaming (%s); falling back to grounded extractive summary.",
+            client.provider,
+            exc,
+        )
+        failed_provider = client.provider
+        client = GroundedFallbackClient()
+        parts = []
+        yield {"event": "fallback", "data": {"reason": "llm_error", "failed_provider": failed_provider}}
+        async for chunk in client.generate_stream(query=query, context=context, history=history):
+            parts.append(chunk)
+            yield {"event": "token", "data": {"text": chunk}}
+
+    yield {"event": "done", "data": _final_fields("".join(parts).strip(), products, query, client)}

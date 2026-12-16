@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import httpx
 
 from catalogsearch.data_collection.label_queries import load_intent_dataset
 from catalogsearch.deployment.api import app
 from catalogsearch.deployment.predict import IntentClassifierService
 from catalogsearch.deployment.rag import (
     GroundedFallbackClient,
+    OllamaClient,
+    OpenAIClient,
     analyze_grounding,
     check_grounding,
+    close_http_client,
     condense_query,
     format_product_context,
+    format_sse,
     generate_answer,
+    generate_answer_stream,
+    get_http_client,
 )
 from catalogsearch.deployment.retrieval import ProductRetriever
 from catalogsearch.deployment.router import route_query
@@ -335,6 +343,162 @@ def test_grounding_edge_cases_and_rag_payload():
     assert res["grounded"] is res["grounding"]["grounded"] is True
     assert res["grounding"]["cited_product_ids"]
     assert res["grounding"]["unsupported_prices"] == [] and res["grounding"]["unsupported_products"] == []
+
+
+ANSWER_CHUNKS = ["The Sony ", "WH-1000XM5 at ", "$279 offers active ", "noise cancelling."]
+ANSWER_TEXT = "".join(ANSWER_CHUNKS)
+RAG_QUERY = "which headphones have active noise cancelling?"
+
+
+def _mock_openai(handler, requests: list | None = None) -> OpenAIClient:
+    def recording(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(json.loads(request.content))
+        return handler(request)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
+    return OpenAIClient(api_key="k", model="m", base_url="http://llm.test/v1", timeout=5, http_client=http_client)
+
+
+def _openai_json(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT}}]})
+
+
+def _openai_sse(_request: httpx.Request) -> httpx.Response:
+    deltas = [{"role": "assistant"}, *({"content": c} for c in ANSWER_CHUNKS)]  # first frame has no text
+    frames = [f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas]
+    body = "".join([*frames, "data: [DONE]\n\n"])
+    return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+
+
+def _openai_error(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(500, json={"error": "boom"})
+
+
+class _DroppedStream(httpx.AsyncByteStream):
+    """Streams one SSE token and then loses the connection."""
+
+    async def __aiter__(self):
+        yield f"data: {json.dumps({'choices': [{'delta': {'content': 'The Sony '}}]})}\n\n".encode()
+        raise httpx.ReadError("connection dropped")
+
+
+def _collect(stream) -> list[dict]:
+    async def run():
+        return [event async for event in stream]
+
+    return asyncio.run(run())
+
+
+def test_shared_http_client_is_pooled_and_reusable():
+    async def run():
+        first = get_http_client()
+        assert get_http_client() is first  # one pool for all requests
+        await close_http_client()
+        assert first.is_closed
+        second = get_http_client()
+        assert second is not first and not second.is_closed
+        await close_http_client()
+
+        # A client reuses its (injected/shared) pool across requests instead of opening a new one each time
+        client = _mock_openai(_openai_json)
+        assert await client.generate("q", "ctx") == ANSWER_TEXT
+        assert await client.generate("q", "ctx") == ANSWER_TEXT
+        assert client._http().is_closed is False
+        await client._http().aclose()
+
+    asyncio.run(run())
+
+
+def test_generate_answer_reports_provider_and_fallback():
+    retriever = _sample_retriever()
+    requests: list[dict] = []
+    llm = asyncio.run(
+        generate_answer(
+            RAG_QUERY,
+            history=[{"role": "user", "content": "hi"}],
+            top_k=2,
+            retriever=retriever,
+            llm_client=_mock_openai(_openai_json, requests),
+        )
+    )
+    assert llm["provider"] == "openai" and llm["used_fallback"] is False
+    assert llm["answer"] == ANSWER_TEXT and llm["grounded"] is True
+    # prompt carries the history turn plus catalog specs for the model to use
+    assert requests[0]["messages"][1] == {"role": "user", "content": "hi"}
+    assert "Specs: Battery Life: 30 hours" in requests[0]["messages"][-1]["content"]
+
+    # Provider error -> observable fallback instead of a silent one
+    failed = asyncio.run(
+        generate_answer(RAG_QUERY, top_k=2, retriever=retriever, llm_client=_mock_openai(_openai_error))
+    )
+    assert failed["provider"] == "fallback" and failed["used_fallback"] is True
+    assert failed["retrieved_products"] and failed["grounded"] is True
+
+    extractive = asyncio.run(
+        generate_answer(RAG_QUERY, top_k=2, retriever=retriever, llm_client=GroundedFallbackClient())
+    )
+    assert extractive["provider"] == "fallback" and extractive["used_fallback"] is True
+
+
+def test_generate_answer_stream_emits_products_tokens_done():
+    events = _collect(
+        generate_answer_stream(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=_mock_openai(_openai_sse))
+    )
+    names = [e["event"] for e in events]
+    assert names[0] == "products" and names[-1] == "done"
+    assert names[1:-1] == ["token"] * len(ANSWER_CHUNKS)
+    assert events[0]["data"]["retrieved_products"][0]["product_id"] == "p_sony"
+    assert [e["data"]["text"] for e in events if e["event"] == "token"] == ANSWER_CHUNKS
+
+    done = events[-1]["data"]
+    assert done["answer"] == ANSWER_TEXT.strip()
+    assert done["grounded"] is True and done["provider"] == "openai" and done["used_fallback"] is False
+    assert done["grounding"]["cited_product_ids"] == ["p_sony"]
+
+
+def test_generate_answer_stream_recovers_when_llm_drops_mid_stream():
+    def dropped(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_DroppedStream())
+
+    events = _collect(
+        generate_answer_stream(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=_mock_openai(dropped))
+    )
+    names = [e["event"] for e in events]
+    assert names[:3] == ["products", "token", "fallback"]  # client must discard text before `fallback`
+    assert events[2]["data"] == {"reason": "llm_error", "failed_provider": "openai"}
+    assert names[-1] == "done" and names.count("token") > 1
+    done = events[-1]["data"]
+    assert done["used_fallback"] is True and done["provider"] == "fallback"
+    assert done["answer"] == "".join(e["data"]["text"] for e in events[3:-1]).strip()
+
+    # Plain fallback client streams the same events without a `fallback` marker
+    plain = _collect(
+        generate_answer_stream(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=GroundedFallbackClient())
+    )
+    assert "fallback" not in [e["event"] for e in plain] and plain[-1]["data"]["used_fallback"] is True
+
+
+def test_ollama_stream_and_sse_formatting():
+    ndjson = "\n".join(
+        json.dumps(line)
+        for line in [
+            {"message": {"content": "Hello "}, "done": False},
+            {"message": {"content": "there"}, "done": False},
+            {"message": {"content": ""}, "done": True},
+        ]
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=ndjson.encode()))
+    ollama = OllamaClient(host="http://ollama.test", timeout=5, http_client=httpx.AsyncClient(transport=transport))
+
+    async def run():
+        return [chunk async for chunk in ollama.generate_stream("q", "ctx")]
+
+    assert asyncio.run(run()) == ["Hello ", "there"]
+
+    frame = format_sse({"event": "token", "data": {"text": "line1\nline2 \u2713", "price": float("nan")}})
+    assert frame.startswith("event: token\ndata: ") and frame.endswith("\n\n")
+    assert json.loads(frame.split("data: ", 1)[1]) == {"text": "line1\nline2 \u2713", "price": None}
 
 
 def test_router_dispatches_search_and_info(tmp_path: Path):
