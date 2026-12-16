@@ -10,7 +10,12 @@ from fastapi.testclient import TestClient
 from catalogsearch.data_collection.label_queries import load_intent_dataset
 from catalogsearch.deployment.api import app
 from catalogsearch.deployment.predict import IntentClassifierService
-from catalogsearch.deployment.rag import GroundedFallbackClient, check_grounding, generate_answer
+from catalogsearch.deployment.rag import (
+    GroundedFallbackClient,
+    check_grounding,
+    format_product_context,
+    generate_answer,
+)
 from catalogsearch.deployment.retrieval import ProductRetriever
 from catalogsearch.deployment.router import route_query
 from catalogsearch.preprocessing.clean_products import clean_product_record
@@ -28,6 +33,7 @@ def _sample_retriever() -> ProductRetriever:
                 "category": "headphones",
                 "price": 279.0,
                 "rating": 4.8,
+                "specs": {"Battery Life": "30 hours", "Connectivity": "Bluetooth 5.2"},
                 "source": "test",
             }
         ),
@@ -64,6 +70,7 @@ def _sample_retriever() -> ProductRetriever:
                 "category": "laptop",
                 "price": 1199.0,
                 "rating": 4.6,
+                "specs": {"RAM": "16 GB DDR5", "Processor": "AMD Ryzen 9", "Price (as shown)": "KHR 4,000,000"},
                 "source": "test",
             }
         ),
@@ -114,6 +121,38 @@ def test_rag_pipeline_produces_grounded_answer():
     )
     assert laptop_res["retrieved_products"][0]["category"] == "laptop"
     assert "nan/5" not in laptop_res["answer"].lower()
+
+
+def test_context_includes_specs_and_features():
+    retriever = _sample_retriever()
+    sony = retriever.retrieve("sony wh-1000xm5", top_k=1)
+    context = format_product_context(sony)
+    assert "Specs: Battery Life: 30 hours; Connectivity: Bluetooth 5.2" in context
+
+    # Features come from the product record (list or ';'-separated string)
+    with_features = format_product_context(
+        [{**sony[0], "features": ["Active noise cancelling", "Multipoint pairing"]}]
+    )
+    assert "Features: Active noise cancelling; Multipoint pairing" in with_features
+    as_string = format_product_context([{**sony[0], "features": "Fast charge; 30h battery"}])
+    assert "Features: Fast charge; 30h battery" in as_string
+
+    # Priority specs first, price-like specs dropped so they cannot contradict the price field
+    laptop = [p for p in retriever.retrieve("asus rog laptop", top_k=4) if p["product_id"] == "p_laptop"]
+    laptop_context = format_product_context(laptop)
+    assert "RAM: 16 GB DDR5" in laptop_context and "Processor: AMD Ryzen 9" in laptop_context
+    assert "KHR" not in laptop_context
+
+
+def test_context_marks_missing_specs_and_truncates_long_text():
+    no_specs = format_product_context([{"product_id": "x1", "title": "Mystery Phone", "price": 10.0}])
+    assert "Specs: not listed in catalog" in no_specs
+    assert "Features: not listed in catalog" in no_specs
+
+    long_desc = "word " * 400
+    context = format_product_context([{"product_id": "x2", "title": "Long", "description": long_desc}])
+    summary = context.split("Summary: ", 1)[1]
+    assert 400 < len(summary) <= 504 and summary.endswith("...")
 
 
 def test_router_dispatches_search_and_info(tmp_path: Path):

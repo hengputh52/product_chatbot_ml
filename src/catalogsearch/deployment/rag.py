@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import logging
 import math
+import re
 from typing import Any
 
 import httpx
@@ -23,8 +24,38 @@ SYSTEM_PROMPT = (
     "You are CatalogSearch Assistant, an electronics shopping advisor. "
     "Answer the user's question clearly and concisely using ONLY the retrieved catalog "
     "products provided in the context. Cite relevant product titles and prices when "
-    "making recommendations, and never invent specifications or products not in the context."
+    "making recommendations, and quote prices exactly as listed. "
+    "Use the Specs and Features lines to answer technical questions. If a spec or feature "
+    "is marked 'not listed in catalog' or is absent, say it is not listed in the catalog; "
+    "never guess it, and never invent specifications or products not in the context."
 )
+
+NOT_LISTED = "not listed in catalog"
+MAX_CONTEXT_DESCRIPTION_CHARS = 500
+MAX_CONTEXT_SPECS = 10
+MAX_CONTEXT_FEATURES = 6
+MAX_SPEC_VALUE_CHARS = 80
+
+# Spec keys most useful for buying questions, in display priority order.
+_PRIORITY_SPEC_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\bram\b|memory installed|memory size",
+        r"processor|\bcpu\b|chipset",
+        r"storage|hard drive|hard disk|flash memory|\bssd\b",
+        r"screen size|display size|display type|display technology|screen type",
+        r"resolution",
+        r"graphics|\bgpu\b",
+        r"battery",
+        r"watt|power|output",
+        r"operating system|\bos\b",
+        r"connectivity|wireless|bluetooth|noise",
+        r"weight",
+        r"color",
+    )
+)
+# Price-like spec keys are dropped so they cannot contradict the catalog price field.
+_SKIPPED_SPEC_KEY_RE = re.compile(r"price|date first available|^stock$|^brand( name)?$", re.IGNORECASE)
 
 
 def _valid_number(value: Any) -> float | None:
@@ -37,8 +68,58 @@ def _valid_number(value: Any) -> float | None:
     return None if math.isnan(num) or math.isinf(num) else num
 
 
+def _clip(text: str, limit: int) -> str:
+    """Collapse whitespace and cut at a word boundary once text exceeds limit."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut}..."
+
+
+def _spec_priority(key: str) -> int:
+    for rank, pattern in enumerate(_PRIORITY_SPEC_PATTERNS):
+        if pattern.search(key):
+            return rank
+    return len(_PRIORITY_SPEC_PATTERNS)
+
+
+def format_specs(specs: Any, max_items: int = MAX_CONTEXT_SPECS) -> str:
+    """Render the most decision-relevant specs as 'Key: value; ...' (empty string if none)."""
+    if not isinstance(specs, dict):
+        return ""
+    entries: list[tuple[int, int, str, str]] = []
+    seen_values: set[str] = set()
+    for order, (key, value) in enumerate(specs.items()):
+        key_text = " ".join(str(key).split())
+        value_text = _clip(value, MAX_SPEC_VALUE_CHARS) if value is not None else ""
+        if not key_text or not value_text or _SKIPPED_SPEC_KEY_RE.search(key_text):
+            continue
+        value_key = value_text.lower()
+        if value_key in seen_values:  # e.g. 'Special Feature' / 'Special Features'
+            continue
+        seen_values.add(value_key)
+        entries.append((_spec_priority(key_text), order, key_text, value_text))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return "; ".join(f"{key}: {value}" for _, _, key, value in entries[:max_items])
+
+
+def format_features(features: Any, max_items: int = MAX_CONTEXT_FEATURES) -> str:
+    """Render product feature bullets (list or ';'/newline separated string) as 'a; b; c'."""
+    if features is None:
+        return ""
+    if isinstance(features, str):
+        items = re.split(r"[;\n]+", features)
+    elif isinstance(features, (list, tuple, set)):
+        items = [str(item) for item in features]
+    else:
+        return ""
+    cleaned = [_clip(item, 100) for item in items if str(item).strip()]
+    return "; ".join(cleaned[:max_items])
+
+
 def format_product_context(products: list[dict[str, Any]]) -> str:
-    """Format retrieved products into a grounded prompt context block."""
+    """Format retrieved products (with specs & features) into a grounded prompt context block."""
     if not products:
         return "No matching products were retrieved from the catalog."
 
@@ -48,11 +129,16 @@ def format_product_context(products: list[dict[str, Any]]) -> str:
         rating_num = _valid_number(prod.get("rating"))
         price = f"${price_num:,.2f}" if price_num is not None else "Price unavailable"
         rating = f"{rating_num:.1f}/5" if rating_num is not None else "No rating"
-        desc = (prod.get("description") or "")[:220].strip()
+        desc = _clip(prod.get("description") or "", MAX_CONTEXT_DESCRIPTION_CHARS)
+        specs = format_specs(prod.get("specs")) or NOT_LISTED
+        features = format_features(prod.get("features")) or NOT_LISTED
         lines.append(
             f"[{idx}] {prod.get('title', 'Unknown')} | ID: {prod.get('product_id')} | "
             f"Brand: {prod.get('brand', 'Unknown')} | Category: {prod.get('category', 'other')} | "
-            f"Price: {price} | Rating: {rating}\n    Summary: {desc}"
+            f"Price: {price} | Rating: {rating}\n"
+            f"    Specs: {specs}\n"
+            f"    Features: {features}\n"
+            f"    Summary: {desc or NOT_LISTED}"
         )
     return "\n".join(lines)
 
