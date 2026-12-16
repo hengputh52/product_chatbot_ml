@@ -12,6 +12,7 @@ from catalogsearch.deployment.api import app
 from catalogsearch.deployment.predict import IntentClassifierService
 from catalogsearch.deployment.rag import (
     GroundedFallbackClient,
+    analyze_grounding,
     check_grounding,
     condense_query,
     format_product_context,
@@ -230,6 +231,110 @@ def test_rag_follow_up_keeps_prior_topic_category():
         )
     )
     assert any(p["category"] != "laptop" for p in no_history["retrieved_products"])
+
+
+GROUNDING_PRODUCTS = [
+    {
+        "product_id": "p_sony",
+        "title": "Sony WH-1000XM5 Wireless ANC Headphones",
+        "brand": "Sony",
+        "category": "headphones",
+        "price": 279.0,
+        "description": "Premium active noise cancelling Bluetooth headphones.",
+        "specs": {"Battery Life": "30 hours"},
+    },
+    {
+        "product_id": "amazon:B003VN2Q5A",
+        "title": "ASUS ROG Gaming Laptop RTX 4060 16GB RAM",
+        "brand": "ASUS",
+        "category": "laptop",
+        "price": 1199.0,
+        "description": "High performance gaming laptop.",
+        "specs": {"RAM": "16 GB DDR5"},
+    },
+]
+
+
+def test_grounding_accepts_answers_supported_by_retrieved_products():
+    answers = [
+        "I recommend the Sony WH-1000XM5 at $279 for noise cancelling, with a 30 hours battery.",
+        "Go with the Sony WH1000XM5 ($279.00).",  # model code without the hyphen
+        "The ASUS ROG Gaming Laptop is $1,199 with 16GB RAM and an RTX 4060.",
+        "Option [1] is $279 and option [2] is $1,199.",  # context index references
+        "1. **Sony WH-1000XM5** - $279\n2. **ASUS ROG Gaming Laptop** - $1,199",
+        "See amazon:B003VN2Q5A for gaming; it runs Microsoft Windows.",
+    ]
+    for answer in answers:
+        detail = analyze_grounding(answer, GROUNDING_PRODUCTS)
+        assert detail["grounded"] is True, (answer, detail)
+        assert detail["reason"] == "ok"
+        assert detail["cited_product_ids"]
+        assert check_grounding(answer, GROUNDING_PRODUCTS) is True
+
+    both = analyze_grounding("Sony WH-1000XM5 ($279) vs ASUS ROG Gaming Laptop ($1,199).", GROUNDING_PRODUCTS)
+    assert both["cited_product_ids"] == ["p_sony", "amazon:B003VN2Q5A"]
+    assert both["unsupported_prices"] == [] and both["unsupported_products"] == []
+
+
+def test_grounding_rejects_hallucinated_products():
+    cases = {
+        "I recommend the Sony WH-1000XM6 for travel.": "WH-1000XM6",  # wrong model number
+        "The Bose QuietComfort Ultra beats the Sony WH-1000XM5.": "Bose QuietComfort Ultra",  # not retrieved
+        "Try the Apple iPhone 16 Pro, or the Sony WH-1000XM5.": "Apple iPhone 16 Pro",
+        "The ASUS ROG Gaming Laptop RTX 4090 is great.": "RTX 4090",  # wrong spec variant
+        "Sony WH-1000XM5 is solid; also see amazon:ZZ999.": "amazon:ZZ999",  # unknown product id
+        "Sony WH-1000XM5 [7] is solid.": "[7]",  # context index out of range
+    }
+    for answer, expected in cases.items():
+        detail = analyze_grounding(answer, GROUNDING_PRODUCTS)
+        assert detail["grounded"] is False, answer
+        assert detail["reason"] == "unsupported_product"
+        assert expected in detail["unsupported_products"], (answer, detail)
+        assert check_grounding(answer, GROUNDING_PRODUCTS) is False
+
+    # Retrieved context only has the headphones, so a laptop recommendation is not grounded
+    laptop_only = analyze_grounding("The ASUS ROG Gaming Laptop is great.", GROUNDING_PRODUCTS[:1])
+    assert laptop_only["grounded"] is False and laptop_only["cited_product_ids"] == []
+
+
+def test_grounding_rejects_fabricated_prices():
+    fake = analyze_grounding("The Sony WH-1000XM5 costs $199 right now.", GROUNDING_PRODUCTS)
+    assert fake["grounded"] is False
+    assert fake["reason"] == "unsupported_price"
+    assert fake["unsupported_prices"] == [199.0]
+    assert fake["cited_product_ids"] == ["p_sony"]  # the product is real, only the price is wrong
+
+    # A real price attached to the wrong product is also rejected
+    swapped = analyze_grounding("The Sony WH-1000XM5 costs $1,199.", GROUNDING_PRODUCTS)
+    assert swapped["grounded"] is False and swapped["unsupported_prices"] == [1199.0]
+
+    # Small rounding is tolerated; larger drift is not
+    assert check_grounding("Sony WH-1000XM5 for about $280.", GROUNDING_PRODUCTS) is True
+    assert check_grounding("Sony WH-1000XM5 for about $300.", GROUNDING_PRODUCTS) is False
+
+    # A budget the user typed may be repeated, but an invented amount may not
+    budget = "Within your $800 budget I found nothing better than the Sony WH-1000XM5 at $279."
+    assert check_grounding(budget, GROUNDING_PRODUCTS, query="headphones under $800") is True
+    assert check_grounding(budget, GROUNDING_PRODUCTS) is False
+
+
+def test_grounding_edge_cases_and_rag_payload():
+    assert analyze_grounding("", GROUNDING_PRODUCTS)["reason"] == "empty_answer"
+    assert analyze_grounding("Sony WH-1000XM5", [])["reason"] == "no_products"
+    generic = analyze_grounding("Wireless gaming headphones are great.", GROUNDING_PRODUCTS)
+    assert generic["grounded"] is False and generic["reason"] == "no_product_cited"
+
+    res = asyncio.run(
+        generate_answer(
+            "which headphones have active noise cancelling?",
+            top_k=2,
+            retriever=_sample_retriever(),
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert res["grounded"] is res["grounding"]["grounded"] is True
+    assert res["grounding"]["cited_product_ids"]
+    assert res["grounding"]["unsupported_prices"] == [] and res["grounding"]["unsupported_products"] == []
 
 
 def test_router_dispatches_search_and_info(tmp_path: Path):

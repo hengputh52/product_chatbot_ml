@@ -17,7 +17,7 @@ from catalogsearch.deployment.retrieval import (
     extract_query_constraints,
     get_retriever,
 )
-from catalogsearch.preprocessing.text_pipeline import preprocess_tokens
+from catalogsearch.preprocessing.text_pipeline import normalize_text, preprocess_tokens, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -264,23 +264,260 @@ class GroundedFallbackClient(BaseLLMClient):
         )
 
 
-def check_grounding(answer: str, retrieved_products: list[dict[str, Any]]) -> bool:
-    """Verify whether the generated answer references terms from retrieved catalog products."""
-    if not answer or not retrieved_products:
-        return False
+# ---------------------------------------------------------------------------
+# Grounding verification (product references + cited prices)
+# ---------------------------------------------------------------------------
+PRICE_TOLERANCE_ABS = 1.0
+PRICE_TOLERANCE_REL = 0.01
+MAX_MENTION_NAME_TOKENS = 4
 
-    answer_tokens = set(preprocess_tokens(answer, keep_intent_words=False))
-    if not answer_tokens:
-        return False
+# Brand and product-line words that start a product mention ("Sony WH-1000XM5", "iPhone 15 Pro").
+KNOWN_BRANDS: frozenset[str] = frozenset(
+    {
+        "apple", "samsung", "sony", "bose", "jbl", "dell", "hp", "lenovo", "asus", "acer", "msi",
+        "microsoft", "google", "xiaomi", "huawei", "oppo", "vivo", "oneplus", "honor", "realme",
+        "redmi", "lg", "anker", "logitech", "nokia", "motorola", "razer", "beats", "sennheiser",
+        "garmin", "fitbit", "toshiba", "canon", "epson", "tcl", "vizio", "hisense", "boat",
+        "iphone", "ipad", "macbook", "airpods", "galaxy", "pixel", "thinkpad", "ideapad",
+        "surface", "xps", "inspiron", "latitude", "zenbook", "vivobook", "rog", "predator",
+        "legion", "pavilion", "spectre", "omen", "chromebook",
+    }
+)  # fmt: skip
+_PLATFORM_WORDS = frozenset(
+    {"windows", "android", "ios", "macos", "os", "chrome", "play", "store", "assistant", "pay", "music", "office"}
+)
+_UNIT_TOKEN_RE = re.compile(
+    r"^\d+(?:gb|tb|mb|kb|w|kw|wh|mah|hz|khz|mhz|ghz|mm|cm|m|v|a|ah|mp|nm|k|g|h|hr|hrs|ms|x|px|p|in|inch|"
+    r"st|nd|rd|th|e)?$"
+)
+_UNIT_WORDS = frozenset({"gb", "tb", "mb", "w", "wh", "mah", "hz", "ghz", "mhz", "mm", "cm", "inch", "mp", "v"})
+_LEADING_NUMBER_RE = re.compile(r"\d+")
+_PRICE_PREFIX_RE = re.compile(r"(?:\$|\busd\s*)\s?(\d[\d,]*(?:\.\d+)?)", re.IGNORECASE)
+_PRICE_SUFFIX_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(?:usd|dollars?)\b", re.IGNORECASE)
+_PRODUCT_ID_RE = re.compile(r"\b[a-z][a-z0-9_]*:[A-Za-z0-9][A-Za-z0-9_.-]*")
+_INDEX_REF_RE = re.compile(r"\[(\d{1,2})\]")
+# Series numbers such as "RTX 4090" / "XPS 9520" (years excluded)
+_SERIES_NUMBER_RE = re.compile(r"\b([A-Z]{2,}[A-Za-z]*)\s+((?!(?:19|20)\d{2}\b)\d{3,5})[A-Za-z]*\b")
+_SENTENCE_SPLIT_RE = re.compile(r"\n+|(?<=[.!?])\s+")
 
-    for prod in retrieved_products:
-        title_tokens = set(preprocess_tokens(str(prod.get("title") or ""), keep_intent_words=False))
-        pid = str(prod.get("product_id") or "").lower()
-        if pid and pid in answer.lower():
+
+def _squash(token: str) -> str:
+    return token.replace("-", "")
+
+
+def _is_model_token(token: str) -> bool:
+    """Strong model-number shape: letters+digits (e.g. wh-1000xm5, e6510), not a unit like 16gb."""
+    squashed = _squash(token)
+    if len(squashed) < 4 or _UNIT_TOKEN_RE.match(squashed):
+        return False
+    return any(c.isdigit() for c in squashed) and any(c.isalpha() for c in squashed)
+
+
+def _expand_tokens(text: str) -> set[str]:
+    """Token set incl. hyphen-free forms, hyphen parts, and number+unit merges ('16', 'gb' -> '16gb')."""
+    tokens = tokenize(normalize_text(text))
+    out: set[str] = set()
+    for idx, tok in enumerate(tokens):
+        out.add(tok)
+        out.add(_squash(tok))
+        out.update(tok.split("-"))
+        lead = _LEADING_NUMBER_RE.match(tok)
+        if lead:  # '120hz' -> '120', '3103fdw' -> '3103'
+            out.add(lead.group(0))
+        if tok.isdigit() and idx + 1 < len(tokens) and tokens[idx + 1] in _UNIT_WORDS:
+            out.add(tok + tokens[idx + 1])
+    return out
+
+
+def _extract_prices(text: str) -> list[float]:
+    prices: list[float] = []
+    for pattern in (_PRICE_PREFIX_RE, _PRICE_SUFFIX_RE):
+        for match in pattern.finditer(text):
+            value = _valid_number(match.group(1).rstrip(",").replace(",", ""))
+            if value is not None:
+                prices.append(value)
+    return prices
+
+
+def _price_matches(price: float, candidates: list[float]) -> bool:
+    return any(abs(price - c) <= max(PRICE_TOLERANCE_ABS, PRICE_TOLERANCE_REL * c) for c in candidates)
+
+
+class _ProductView:
+    """Pre-tokenized view of a retrieved product used by grounding checks."""
+
+    def __init__(self, product: dict[str, Any], index: int) -> None:
+        self.index = index
+        self.product_id = str(product.get("product_id") or "")
+        self.brand = str(product.get("brand") or "").strip().lower()
+        self.price = _valid_number(product.get("price"))
+        title = str(product.get("title") or "")
+        self.title_tokens = preprocess_tokens(title, keep_intent_words=False)
+        self.title_joined = " ".join(self.title_tokens)
+        self.identity_tokens = _expand_tokens(f"{title} {self.brand} {self.product_id}")
+        specs = product.get("specs")
+        spec_text = " ".join(f"{k} {v}" for k, v in specs.items()) if isinstance(specs, dict) else ""
+        features = product.get("features")
+        feature_text = " ".join(map(str, features)) if isinstance(features, (list, tuple)) else str(features or "")
+        body = f"{product.get('category') or ''} {product.get('description') or ''} {spec_text} {feature_text}"
+        self.all_tokens = self.identity_tokens | _expand_tokens(body)
+        # Dollar amounts quoted in the product's own text (e.g. "OFF-$10", "Old price: $349") are known facts
+        self.known_prices = ([self.price] if self.price is not None else []) + _extract_prices(f"{title} {body}")
+
+    def is_cited(self, text: str, text_tokens: set[str], joined_tokens: str) -> bool:
+        """True when text references this product by id, full title, model code, or its leading words."""
+        if self.product_id and self.product_id.lower() in text.lower():
             return True
-        if len(answer_tokens & title_tokens) >= 2:
+        if not self.title_tokens:
+            return False
+        if f" {self.title_joined} " in joined_tokens:
+            return True
+        if any(_is_model_token(t) and _squash(t) in text_tokens for t in self.title_tokens):
+            return True
+        head = [_squash(t) for t in self.title_tokens[:2]]
+        return len(head) == 2 and all(t in text_tokens for t in head)
+
+
+def _brand_mentions(text: str, brands: frozenset[str]) -> list[tuple[str, list[str]]]:
+    """Find 'Brand Name Tokens' runs, e.g. ('Sony', ['WH-1000XM5']) from 'Sony WH-1000XM5 headphones'."""
+    alt = "|".join(re.escape(b) for b in sorted(brands, key=len, reverse=True))
+    # Name tokens must contain an uppercase letter or digit, so lowercase prose ends the mention
+    pattern = re.compile(rf"\b(?i:{alt})\b(?:[ ]+(?=[A-Za-z0-9-]*[A-Z0-9])[A-Za-z0-9-]+){{0,{MAX_MENTION_NAME_TOKENS}}}")
+    mentions: list[tuple[str, list[str]]] = []
+    for match in pattern.finditer(text):
+        words = match.group(0).split()
+        mentions.append((words[0], words[1:]))
+    return mentions
+
+
+def _mention_supported(
+    brand: str, name_tokens: list[str], views: list[_ProductView], query_tokens: set[str]
+) -> bool:
+    brand_low = brand.lower()
+    name = [_squash(t.lower()) for t in name_tokens]
+    name = [t for t in name if t and t not in config.BASE_STOPWORDS]
+    if name and name[0] in _PLATFORM_WORDS:
+        return True  # "Apple iOS", "Google Play": platform names, not products
+    if not name:
+        return brand_low in query_tokens or any(brand_low in v.identity_tokens for v in views)
+    for view in views:
+        if brand_low not in view.identity_tokens:
+            continue
+        numeric = [t for t in name if t.isdigit()]
+        alnum_models = [t for t in name if any(c.isdigit() for c in t) and not t.isdigit()]
+        hits = sum(1 for t in name if t in view.all_tokens)
+        if (
+            all(t in view.identity_tokens for t in numeric)
+            and all(t in view.all_tokens for t in alnum_models)
+            and hits / len(name) >= 0.5
+        ):
             return True
     return False
+
+
+def analyze_grounding(
+    answer: str,
+    retrieved_products: list[dict[str, Any]],
+    query: str = "",
+    known_brands: frozenset[str] = KNOWN_BRANDS,
+) -> dict[str, Any]:
+    """Verify an answer against the retrieved products and return a structured detail payload.
+
+    Checks that (1) at least one retrieved product is referenced, (2) every referenced product id,
+    `[n]` index, brand+model mention and model code belongs to the retrieved set (or the query),
+    and (3) every dollar amount matches the price of the product cited in the same sentence
+    (or any retrieved product / query price when no product is cited there).
+    """
+    detail: dict[str, Any] = {
+        "grounded": False,
+        "cited_product_ids": [],
+        "unsupported_prices": [],
+        "unsupported_products": [],
+        "reason": "ok",
+    }
+    if not answer or not answer.strip():
+        detail["reason"] = "empty_answer"
+        return detail
+    if not retrieved_products:
+        detail["reason"] = "no_products"
+        return detail
+
+    views = [_ProductView(prod, idx) for idx, prod in enumerate(retrieved_products, start=1)]
+    retrieved_ids = {v.product_id.lower() for v in views}
+    query_tokens = _expand_tokens(query)
+    unsupported: list[str] = []
+
+    # Explicit references: product ids and [n] context indices
+    cited: dict[str, None] = {}
+    for raw_id in _PRODUCT_ID_RE.findall(answer):
+        pid = raw_id.rstrip(".-_")
+        if pid.lower() in retrieved_ids:
+            cited[next(v.product_id for v in views if v.product_id.lower() == pid.lower())] = None
+        elif pid not in unsupported:
+            unsupported.append(pid)
+    for ref in _INDEX_REF_RE.findall(answer):
+        number = int(ref)
+        if 1 <= number <= len(views):
+            cited[views[number - 1].product_id] = None
+        elif f"[{number}]" not in unsupported:
+            unsupported.append(f"[{number}]")
+
+    # Brand + model mentions and standalone model codes must exist in retrieved context
+    scan_text = _PRODUCT_ID_RE.sub(" ", answer)
+    context_tokens = set().union(*(v.all_tokens for v in views)) | query_tokens
+    brands = known_brands | {v.brand for v in views if v.brand not in {"", "unknown", "other"}}
+    flagged_models: list[str] = []
+    for token in dict.fromkeys(tokenize(normalize_text(scan_text))):
+        if _is_model_token(token) and _squash(token) not in context_tokens:
+            flagged_models.append(token)
+    for prefix, number in _SERIES_NUMBER_RE.findall(scan_text):
+        if number not in context_tokens and f"{prefix} {number}" not in unsupported:
+            unsupported.append(f"{prefix} {number}")
+    for brand, name_tokens in _brand_mentions(scan_text, brands):
+        mention = " ".join([brand, *name_tokens])
+        if any(m in _squash(mention.lower()) for m in map(_squash, flagged_models)):
+            continue  # already reported via its model code
+        if not _mention_supported(brand, name_tokens, views, query_tokens) and mention not in unsupported:
+            unsupported.append(mention)
+    unsupported.extend(m.upper() if "-" in m else m for m in flagged_models if m not in unsupported)
+
+    # Cited products (whole answer) and price verification (per sentence)
+    answer_tokens = preprocess_tokens(answer, keep_intent_words=False)
+    answer_token_set = {_squash(t) for t in answer_tokens} | {_squash(t) for t in tokenize(normalize_text(answer))}
+    joined = f" {' '.join(answer_tokens)} "
+    for view in views:
+        if view.is_cited(answer, answer_token_set, joined):
+            cited[view.product_id] = None
+
+    all_prices = [p for v in views for p in v.known_prices] + _extract_prices(query)
+    bad_prices: list[float] = []
+    for sentence in _SENTENCE_SPLIT_RE.split(answer):
+        prices = _extract_prices(sentence)
+        if not prices:
+            continue
+        s_tokens = preprocess_tokens(sentence, keep_intent_words=False)
+        s_token_set = {_squash(t) for t in s_tokens} | {_squash(t) for t in tokenize(normalize_text(sentence))}
+        s_joined = f" {' '.join(s_tokens)} "
+        local = [p for v in views if v.is_cited(sentence, s_token_set, s_joined) for p in v.known_prices]
+        allowed = local + _extract_prices(query) if local else all_prices
+        bad_prices.extend(p for p in prices if not _price_matches(p, allowed) and p not in bad_prices)
+
+    detail["cited_product_ids"] = list(cited)
+    detail["unsupported_prices"] = bad_prices
+    detail["unsupported_products"] = unsupported
+    if bad_prices:
+        detail["reason"] = "unsupported_price"
+    elif unsupported:
+        detail["reason"] = "unsupported_product"
+    elif not cited:
+        detail["reason"] = "no_product_cited"
+    detail["grounded"] = detail["reason"] == "ok"
+    return detail
+
+
+def check_grounding(answer: str, retrieved_products: list[dict[str, Any]], query: str = "") -> bool:
+    """Boolean form of `analyze_grounding`: True only for answers fully supported by retrieved products."""
+    return bool(analyze_grounding(answer, retrieved_products, query=query)["grounded"])
 
 
 def _select_llm_client(provider: str | None = None) -> BaseLLMClient:
@@ -446,7 +683,7 @@ async def generate_answer(
     retriever: ProductRetriever | None = None,
     llm_client: BaseLLMClient | None = None,
 ) -> dict[str, Any]:
-    """Module contract: returns {'answer': str, 'retrieved_products': [...], 'grounded': bool}."""
+    """Module contract: returns {'answer', 'retrieved_products', 'grounded', 'grounding': {...detail}}."""
     active_retriever = retriever or get_retriever()
     retrieved_products = _retrieve_for_rag(
         query=query, retriever=active_retriever, top_k=top_k, history=history
@@ -461,9 +698,10 @@ async def generate_answer(
         fallback = GroundedFallbackClient()
         answer = await fallback.generate(query=query, context=context, history=history)
 
-    grounded = check_grounding(answer, retrieved_products)
+    grounding = analyze_grounding(answer, retrieved_products, query=query)
     return {
         "answer": answer,
         "retrieved_products": retrieved_products,
-        "grounded": grounded,
+        "grounded": grounding["grounded"],
+        "grounding": grounding,
     }
