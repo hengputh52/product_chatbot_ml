@@ -13,6 +13,7 @@ from catalogsearch.deployment.predict import IntentClassifierService
 from catalogsearch.deployment.rag import (
     GroundedFallbackClient,
     check_grounding,
+    condense_query,
     format_product_context,
     generate_answer,
 )
@@ -153,6 +154,82 @@ def test_context_marks_missing_specs_and_truncates_long_text():
     context = format_product_context([{"product_id": "x2", "title": "Long", "description": long_desc}])
     summary = context.split("Summary: ", 1)[1]
     assert 400 < len(summary) <= 504 and summary.endswith("...")
+
+
+def _laptop_shop_retriever() -> ProductRetriever:
+    def item(pid, title, brand, category, price, desc):
+        return clean_product_record(
+            {
+                "product_id": pid,
+                "title": title,
+                "description": desc,
+                "brand": brand,
+                "category": category,
+                "price": price,
+                "rating": 4.5,
+                "source": "test",
+            }
+        )
+
+    return ProductRetriever.from_products(
+        [
+            item("l_cheap", "Lenovo IdeaPad 5 Laptop 16GB RAM", "Lenovo", "laptop", 749.0, "Great laptop for programming and coding."),
+            item("l_pro", "ASUS ROG Gaming Laptop RTX 4060", "ASUS", "laptop", 1199.0, "High performance laptop for programming."),
+            item("p_sony", "Sony WH-1000XM5 Wireless Headphones", "Sony", "headphones", 279.0, "Noise cancelling headphones."),
+            item("p_charger", "Anker 65W USB-C Fast Charger", "Anker", "charger", 35.0, "Compact GaN charger."),
+        ]
+    )
+
+
+def test_condense_query_rewrites_follow_ups():
+    history = [
+        {"role": "user", "content": "best laptop for programming"},
+        {"role": "assistant", "content": "Consider the Lenovo IdeaPad 5."},
+    ]
+    assert condense_query("what about under $800?", history) == "laptop for programming under $800"
+    # Later price replaces the earlier one across a longer conversation
+    longer = history + [{"role": "user", "content": "what about under $800?"}]
+    assert condense_query("what about under $1000", longer) == "laptop for programming under $1000"
+    assert condense_query("with 16GB RAM", history) == "laptop for programming with 16GB RAM"
+
+    # Standalone queries, topic switches and missing history are left untouched
+    assert condense_query("how does noise cancelling work?", history) == "how does noise cancelling work?"
+    assert condense_query("what about a cheap phone?", history) == "what about a cheap phone?"
+    assert condense_query("what about under $800?", None) == "what about under $800?"
+    assert condense_query("what about under $800?", [{"role": "user", "content": "hello"}]) == (
+        "what about under $800?"
+    )
+
+
+def test_rag_follow_up_keeps_prior_topic_category():
+    retriever = _laptop_shop_retriever()
+    history = [
+        {"role": "user", "content": "best laptop for programming"},
+        {"role": "assistant", "content": "The ASUS ROG laptop is a strong option."},
+    ]
+    follow_up = asyncio.run(
+        generate_answer(
+            "what about cheaper under $800?",
+            history=history,
+            top_k=3,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert follow_up["retrieved_products"]
+    assert all(p["category"] == "laptop" for p in follow_up["retrieved_products"])
+    assert follow_up["retrieved_products"][0]["product_id"] == "l_cheap"
+
+    # Without history the same follow-up has no topic and drifts to other categories
+    no_history = asyncio.run(
+        generate_answer(
+            "what about cheaper under $800?",
+            top_k=3,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert any(p["category"] != "laptop" for p in no_history["retrieved_products"])
 
 
 def test_router_dispatches_search_and_info(tmp_path: Path):

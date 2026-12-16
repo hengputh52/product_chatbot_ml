@@ -12,6 +12,7 @@ import httpx
 
 from catalogsearch import config
 from catalogsearch.deployment.retrieval import (
+    MAX_PRICE_RE,
     ProductRetriever,
     extract_query_constraints,
     get_retriever,
@@ -291,12 +292,100 @@ def _select_llm_client(provider: str | None = None) -> BaseLLMClient:
     return GroundedFallbackClient()
 
 
+# ---------------------------------------------------------------------------
+# History-aware query condensing (rule-based, no extra LLM call)
+# ---------------------------------------------------------------------------
+_LEADING_CUE_RE = re.compile(
+    r"^\s*(?:(?:and|also|but|so|then|ok(?:ay)?|what\s+about|how\s+about|what\s+if)\b[\s,]*)+",
+    re.IGNORECASE,
+)
+_REFINEMENT_START_RE = re.compile(
+    r"^\s*(?:only|just|with|without|under|below|over|above|around|less\s+than|more\s+than|up\s+to|"
+    r"cheaper|lower|higher|bigger|smaller|better|more|less|any|something|anything)\b",
+    re.IGNORECASE,
+)
+_ANAPHORA_RE = re.compile(
+    r"\b(?:it|its|that|this|those|these|them|one|ones|same|similar|alternatives?|instead)\b",
+    re.IGNORECASE,
+)
+_QUESTION_START_RE = re.compile(
+    r"^\s*(?:how|what|why|which|who|when|where|is|are|does|do|can|should|will)\b", re.IGNORECASE
+)
+_LEADING_FILLER_RE = re.compile(
+    r"^\s*(?:(?:what|which)\s+(?:is|are)\s+|(?:can|could)\s+you\s+|please\s+|(?:recommend|suggest|show|find)\s+(?:me\s+)?|"
+    r"i\s+(?:need|want|am\s+looking\s+for|'m\s+looking\s+for)\s+|the\s+|a\s+|an\s+|some\s+|best\s+|top\s+)+",
+    re.IGNORECASE,
+)
+_CHEAPER_RE = re.compile(r"\bcheaper\b", re.IGNORECASE)
+MAX_FOLLOW_UP_WORDS = 3
+
+
+def _has_category(text: str) -> bool:
+    return extract_query_constraints(text)["category"] is not None
+
+
+def _is_follow_up(query: str) -> bool:
+    """Heuristically decide whether a query only makes sense given earlier turns."""
+    if _has_category(query):
+        return False  # names its own device type -> standalone (user switched topic)
+    if _LEADING_CUE_RE.match(query) or _REFINEMENT_START_RE.match(query):
+        return True
+    if _ANAPHORA_RE.search(query):
+        return True
+    if MAX_PRICE_RE.search(query) and len(query.split()) <= 6:
+        return True
+    if _QUESTION_START_RE.match(query):
+        return False
+    return len(query.split()) <= MAX_FOLLOW_UP_WORDS
+
+
+def _merge_follow_up(query: str, anchor: str | None) -> str:
+    """Fold a follow-up query into the previous standalone topic (anchor)."""
+    if not anchor or not _is_follow_up(query):
+        return query
+    follow = _LEADING_CUE_RE.sub("", query).strip(" ?!.,")
+    follow = _CHEAPER_RE.sub("cheap", follow)
+    base = MAX_PRICE_RE.sub("", anchor) if MAX_PRICE_RE.search(follow) else anchor
+    return " ".join(f"{base} {follow}".split())
+
+
+def _topic_of(query: str) -> str:
+    """Strip question filler so a past query reads like a product topic."""
+    return _LEADING_FILLER_RE.sub("", query).strip(" ?!.,")
+
+
+def condense_query(query: str, history: list[dict[str, str]] | None = None) -> str:
+    """Rewrite a follow-up into a standalone retrieval query using prior user turns.
+
+    Example: ["best laptop for programming"] + "what about under $800?"
+    -> "laptop for programming under $800". Standalone queries are returned unchanged.
+    """
+    if not history:
+        return query
+    anchor: str | None = None
+    for turn in history:
+        if str(turn.get("role", "")).lower() != "user":
+            continue
+        content = str(turn.get("content") or "").strip()
+        if not content:
+            continue
+        merged = _merge_follow_up(content, anchor)
+        if _has_category(merged):
+            anchor = _topic_of(merged)
+    return _merge_follow_up(query, anchor)
+
+
 def _retrieve_for_rag(
     query: str,
     retriever: ProductRetriever,
     top_k: int,
+    history: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve grounded products using hybrid search + inferred category/budget constraints."""
+    """Retrieve grounded products using hybrid search + inferred category/budget constraints.
+
+    Follow-up questions are first condensed with `history` so they keep the prior topic.
+    """
+    query = condense_query(query, history)
     constraints = extract_query_constraints(query)
     inferred_cat = constraints["category"]
     max_price = constraints["max_price"]
@@ -359,7 +448,9 @@ async def generate_answer(
 ) -> dict[str, Any]:
     """Module contract: returns {'answer': str, 'retrieved_products': [...], 'grounded': bool}."""
     active_retriever = retriever or get_retriever()
-    retrieved_products = _retrieve_for_rag(query=query, retriever=active_retriever, top_k=top_k)
+    retrieved_products = _retrieve_for_rag(
+        query=query, retriever=active_retriever, top_k=top_k, history=history
+    )
     context = format_product_context(retrieved_products)
 
     client = llm_client or _select_llm_client()
