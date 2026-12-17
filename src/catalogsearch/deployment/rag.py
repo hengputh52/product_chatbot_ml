@@ -35,8 +35,155 @@ SYSTEM_PROMPT = (
     "making recommendations, and never invent specifications or products not in the context. "
     "If a specific model asked about by the user is not in the retrieved catalog context, "
     "explicitly state that it is not currently in stock before comparing or suggesting the "
-    "closest available alternatives from the context."
+    "closest available alternatives from the context.\n\n"
+    "Formatting guidelines (use clean GitHub-Flavored Markdown):\n"
+    "- Start with a brief, direct recommendation or answer (1-2 sentences).\n"
+    "- When comparing products or listing 2 or more product options, present them in a clean "
+    "Markdown table with concise columns (e.g., `| Product | Price | Highlights |` or "
+    "query-relevant spec columns such as RAM, Storage, Display, Rating).\n"
+    "- Format Markdown tables strictly on consecutive lines: NEVER put blank lines between "
+    "the header row, separator row (`|---|---|---|`), and data rows, and put one blank line "
+    "before and after the table.\n"
+    "- Keep table cells concise and scannable; avoid line breaks or unescaped `|` characters "
+    "inside table cells.\n"
+    "- Use short bullet points for key tradeoffs or buying advice when helpful, and use `###` "
+    "headings sparingly for clear sections."
 )
+
+_TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-{1,}:?$")
+_FALLBACK_HEADER_RE = re.compile(
+    r"^\[(\d+)\]\s+(.+?)\s*\|\s*ID:\s*(.+?)\s*\|\s*Brand:\s*(.+?)\s*\|\s*"
+    r"Category:\s*(.+?)\s*\|\s*Price:\s*(.+?)\s*\|\s*Rating:\s*(.+)$"
+)
+
+
+def _is_table_separator_line(line: str) -> bool:
+    stripped = line.strip()
+    if "|" not in stripped or "-" not in stripped:
+        return False
+    inner = stripped
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    cells = [c.strip() for c in inner.split("|")]
+    if not cells:
+        return False
+    has_outer_pipes = stripped.startswith("|") and stripped.endswith("|")
+    if not has_outer_pipes and len(cells) < 2:
+        return False
+    return all(bool(_TABLE_SEPARATOR_CELL_RE.match(c)) for c in cells)
+
+
+def _is_table_pipe_row(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or "|" not in stripped:
+        return False
+    if stripped.startswith(("#", ">", "```")):
+        return False
+    if re.match(r"^[-*+•]\s+", stripped) or re.match(r"^\d+[.)]\s+", stripped):
+        return False
+    return True
+
+
+def _next_non_blank(lines: list[str], start: int) -> int:
+    idx = start
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    return idx
+
+
+def normalize_markdown_answer(text: str) -> str:
+    """Normalize LLM Markdown so tables never break across blank lines or attach to prose."""
+    if not text:
+        return ""
+
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    in_code_fence = False
+    i = 0
+
+    while i < len(raw_lines):
+        line = raw_lines[i]
+        stripped = line.strip()
+
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            out.append(line)
+            i += 1
+            continue
+
+        if in_code_fence:
+            out.append(line)
+            i += 1
+            continue
+
+        # Detect start of a Markdown table (header + optional blank lines + separator)
+        if _is_table_pipe_row(line) and not _is_table_separator_line(line):
+            sep_idx = _next_non_blank(raw_lines, i + 1)
+            if sep_idx < len(raw_lines) and _is_table_separator_line(raw_lines[sep_idx]):
+                header_cols = len([c for c in stripped.strip("|").split("|")])
+
+                def _matches_table_row(candidate: str) -> bool:
+                    if not _is_table_pipe_row(candidate):
+                        return False
+                    cand_stripped = candidate.strip()
+                    if cand_stripped.startswith("|"):
+                        return True
+                    return len(cand_stripped.strip("|").split("|")) >= max(2, header_cols)
+
+                # Ensure one blank line before the table if preceded by non-empty content
+                if out and out[-1].strip():
+                    out.append("")
+
+                out.append(stripped)
+                out.append(raw_lines[sep_idx].strip())
+
+                j = sep_idx + 1
+                while j < len(raw_lines):
+                    if not raw_lines[j].strip():
+                        nxt = _next_non_blank(raw_lines, j + 1)
+                        if (
+                            nxt < len(raw_lines)
+                            and _matches_table_row(raw_lines[nxt])
+                            and not _is_table_separator_line(raw_lines[nxt])
+                        ):
+                            # Check that nxt isn't the header of a brand-new separate table
+                            after_nxt = _next_non_blank(raw_lines, nxt + 1)
+                            if after_nxt < len(raw_lines) and _is_table_separator_line(raw_lines[after_nxt]):
+                                break
+                            j = nxt
+                        else:
+                            break
+
+                    if not _matches_table_row(raw_lines[j]):
+                        break
+                    if _is_table_separator_line(raw_lines[j]):
+                        j += 1
+                        continue
+                    after_j = _next_non_blank(raw_lines, j + 1)
+                    if after_j < len(raw_lines) and _is_table_separator_line(raw_lines[after_j]):
+                        break
+                    out.append(raw_lines[j].strip())
+                    j += 1
+
+                # Ensure one blank line after the table if followed immediately by non-empty content
+                if j < len(raw_lines) and raw_lines[j].strip():
+                    out.append("")
+                i = j
+                continue
+
+        out.append(line)
+        i += 1
+
+    normalized = "\n".join(out)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
+def _escape_table_cell(value: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(value or "")).strip()
+    return cleaned.replace("|", "·")
 
 
 def _valid_number(value: Any) -> float | None:
@@ -169,12 +316,89 @@ class OllamaClient(BaseLLMClient):
 class GroundedFallbackClient(BaseLLMClient):
     """Deterministic extractive fallback used when no external LLM server is reachable."""
 
+    @staticmethod
+    def _parse_context_entries(context: str) -> list[dict[str, str]]:
+        entries: list[dict[str, str]] = []
+        raw_lines = context.splitlines()
+        idx = 0
+        while idx < len(raw_lines):
+            stripped = raw_lines[idx].strip()
+            match = _FALLBACK_HEADER_RE.match(stripped)
+            if match:
+                summary = ""
+                if idx + 1 < len(raw_lines) and raw_lines[idx + 1].strip().startswith("Summary:"):
+                    summary = raw_lines[idx + 1].strip()[len("Summary:") :].strip()
+                    idx += 1
+                entries.append(
+                    {
+                        "num": match.group(1),
+                        "title": match.group(2).strip(),
+                        "product_id": match.group(3).strip(),
+                        "brand": match.group(4).strip(),
+                        "category": match.group(5).strip(),
+                        "price": match.group(6).strip(),
+                        "rating": match.group(7).strip(),
+                        "summary": summary,
+                    }
+                )
+            idx += 1
+        return entries
+
     async def generate(
         self,
         query: str,
         context: str,
         history: list[dict[str, str]] | None = None,
     ) -> str:
+        entries = self._parse_context_entries(context)
+        if entries:
+            top_entries = entries[:5]
+            show_rating = any(
+                e["rating"] and e["rating"].lower() != "no rating" for e in top_entries
+            )
+
+            if show_rating:
+                table_lines = [
+                    "| Product | Price | Rating | Highlights |",
+                    "| --- | --- | --- | --- |",
+                ]
+            else:
+                table_lines = [
+                    "| Product | Price | Highlights |",
+                    "| --- | --- | --- |",
+                ]
+
+            for entry in top_entries:
+                title = _escape_table_cell(entry["title"])
+                price = _escape_table_cell(entry["price"])
+                rating = _escape_table_cell(entry["rating"])
+                brand = _escape_table_cell(entry["brand"])
+                summary = _escape_table_cell(entry["summary"])
+                if len(summary) > 140:
+                    summary = f"{summary[:137].rstrip()}..."
+                highlight_parts = [
+                    part
+                    for part in (
+                        brand if brand and brand.lower() != "unknown" else "",
+                        summary,
+                    )
+                    if part
+                ]
+                highlights = " · ".join(highlight_parts) or _escape_table_cell(entry["category"])
+                product_cell = f"[{entry['num']}] **{title}**"
+                if show_rating:
+                    table_lines.append(f"| {product_cell} | {price} | {rating} | {highlights} |")
+                else:
+                    table_lines.append(f"| {product_cell} | {price} | {highlights} |")
+
+            table_md = "\n".join(table_lines)
+            return (
+                f'Based on the CatalogSearch catalog for your question ("{query}"), '
+                f"here are the most relevant options to consider:\n\n"
+                f"{table_md}\n\n"
+                "Compare their specifications, brand, and price to pick the best fit for your needs."
+            )
+
         lines = [line.strip() for line in context.splitlines() if line.strip().startswith("[")]
         if not lines:
             return (
@@ -184,7 +408,7 @@ class GroundedFallbackClient(BaseLLMClient):
         bullets = "\n".join(f"- {line}" for line in lines[:3])
         return (
             f"Based on the CatalogSearch inventory for your question (\"{query}\"), "
-            f"here are the most relevant options to consider:\n{bullets}\n"
+            f"here are the most relevant options to consider:\n\n{bullets}\n\n"
             "Compare their specifications, brand, and price to pick the best fit for your needs."
         )
 
@@ -350,6 +574,7 @@ async def generate_answer(
         fallback = GroundedFallbackClient()
         answer = await fallback.generate(query=query, context=context, history=history)
 
+    answer = normalize_markdown_answer(answer)
     grounded = check_grounding(answer, retrieved_products)
     return {
         "answer": answer,

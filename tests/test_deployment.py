@@ -550,3 +550,38 @@ def test_mac_alias_and_comparison_rag_retrieval():
     returned_ids = {p["product_id"] for p in res["retrieved_products"]}
     assert returned_ids == {"p_air", "p_pro_m1"}
     assert all(p["category"] == "laptop" for p in res["retrieved_products"])
+
+
+def test_rag_markdown_table_normalization_and_fallback_table():
+    from catalogsearch.deployment.rag import normalize_markdown_answer
+
+    loose_table = (
+        "Other solid options in the same price range\n\n"
+        "| Product | Price | Highlights |\n\n"
+        "|---------|-------|------------|\n\n"
+        "| GIGABYTE AERO 15-X9-RT5W | $898.99 | 1 TB NVMe SSD, 16 GB RAM |\n\n"
+        "| Acer Spin 5 | $449.66 | 8 GB RAM, 13.3\" screen |\n\n"
+        "Compare their specs to choose the best fit."
+    )
+    cleaned = normalize_markdown_answer(loose_table)
+    assert (
+        "| Product | Price | Highlights |\n"
+        "|---------|-------|------------|\n"
+        "| GIGABYTE AERO 15-X9-RT5W | $898.99 | 1 TB NVMe SSD, 16 GB RAM |\n"
+        "| Acer Spin 5 | $449.66 | 8 GB RAM, 13.3\" screen |"
+    ) in cleaned
+    assert cleaned.endswith("\n\nCompare their specs to choose the best fit.")
+
+    retriever = _sample_retriever()
+    res = asyncio.run(
+        generate_answer(
+            "best laptop for coding?",
+            top_k=2,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert "| Product | Price |" in res["answer"]
+    assert "| --- | --- |" in res["answer"]
+    assert "[1]" in res["answer"]
+    assert res["grounded"] is True
