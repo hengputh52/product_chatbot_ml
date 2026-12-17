@@ -480,3 +480,73 @@ def test_api_chat_stream_sse_fallback_and_member3_hook(monkeypatch):
         assert "SECRET_LLM_API_KEY_12345" not in resp3.text
         events3 = _parse_sse_events(resp3.text)
         assert events3[-1] == ("error", {"detail": INTERNAL_SERVER_ERROR_DETAIL})
+
+
+def test_mac_alias_and_comparison_rag_retrieval():
+    from catalogsearch.deployment.rag import split_comparison_query
+    from catalogsearch.deployment.retrieval import expand_query_aliases, extract_query_constraints
+
+    assert extract_query_constraints("compare mac m4 air and mac m1 pro")["category"] == "laptop"
+    assert extract_query_constraints("magic keyboard for mac")["category"] == "accessories"
+    assert extract_query_constraints("mac mini m2")["category"] == "pc"
+    assert "macbook" in expand_query_aliases("mac m1 pro").lower()
+    assert split_comparison_query("compare mac m4 air and mac m1 pro") == ["mac m4 air", "mac m1 pro"]
+
+    products = [
+        clean_product_record(
+            {
+                "product_id": "p_kb",
+                "title": "Magic Keyboard Touch ID for Mac",
+                "description": "Wireless keyboard compatible with Mac.",
+                "brand": "Apple",
+                "category": "pc",
+                "price": 239.0,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "p_case",
+                "title": "XUNDD Case iPad Pro M4",
+                "description": "Protective case for iPad Pro M4.",
+                "brand": "Xundd",
+                "category": "accessories",
+                "price": 19.0,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "p_air",
+                "title": "Apple MacBook Air 13-inch 8GB 256GB",
+                "description": "Lightweight Apple MacBook Air laptop.",
+                "brand": "Apple",
+                "category": "laptop",
+                "price": 799.0,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "p_pro_m1",
+                "title": "Apple MacBook Pro 16 M1 Pro Chip 16GB 512GB",
+                "description": "Apple MacBook Pro laptop with M1 Pro chip.",
+                "brand": "Apple",
+                "category": "laptop",
+                "price": 1899.0,
+                "source": "test",
+            }
+        ),
+    ]
+    retriever = ProductRetriever.from_products(products)
+    res = asyncio.run(
+        generate_answer(
+            "compare mac m4 air and mac m1 pro",
+            top_k=2,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    returned_ids = {p["product_id"] for p in res["retrieved_products"]}
+    assert returned_ids == {"p_air", "p_pro_m1"}
+    assert all(p["category"] == "laptop" for p in res["retrieved_products"])
