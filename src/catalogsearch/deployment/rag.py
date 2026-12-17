@@ -42,7 +42,19 @@ SYSTEM_PROMPT = (
     "never guess it, and never invent specifications or products not in the context. "
     "If a specific model asked about by the user is not in the retrieved catalog context, "
     "explicitly state that it is not currently in stock before comparing or suggesting the "
-    "closest available alternatives from the context."
+    "closest available alternatives from the context.\n\n"
+    "Formatting guidelines (use clean GitHub-Flavored Markdown):\n"
+    "- Start with a brief, direct recommendation or answer (1-2 sentences).\n"
+    "- When comparing products or listing 2 or more product options, present them in a clean "
+    "Markdown table with concise columns (e.g., `| Product | Price | Highlights |` or "
+    "query-relevant spec columns such as RAM, Storage, Display, Rating).\n"
+    "- Format Markdown tables strictly on consecutive lines: NEVER put blank lines between "
+    "the header row, separator row (`|---|---|---|`), and data rows, and put one blank line "
+    "before and after the table.\n"
+    "- Keep table cells concise and scannable; avoid line breaks or unescaped `|` characters "
+    "inside table cells.\n"
+    "- Use short bullet points for key tradeoffs or buying advice when helpful, and use `###` "
+    "headings sparingly for clear sections."
 )
 
 NOT_LISTED = "not listed in catalog"
@@ -68,31 +80,15 @@ _PRIORITY_SPEC_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"weight",
         r"color",
     )
-    "making recommendations, and never invent specifications or products not in the context. "
-    "If a specific model asked about by the user is not in the retrieved catalog context, "
-    "explicitly state that it is not currently in stock before comparing or suggesting the "
-    "closest available alternatives from the context.\n\n"
-    "Formatting guidelines (use clean GitHub-Flavored Markdown):\n"
-    "- Start with a brief, direct recommendation or answer (1-2 sentences).\n"
-    "- When comparing products or listing 2 or more product options, present them in a clean "
-    "Markdown table with concise columns (e.g., `| Product | Price | Highlights |` or "
-    "query-relevant spec columns such as RAM, Storage, Display, Rating).\n"
-    "- Format Markdown tables strictly on consecutive lines: NEVER put blank lines between "
-    "the header row, separator row (`|---|---|---|`), and data rows, and put one blank line "
-    "before and after the table.\n"
-    "- Keep table cells concise and scannable; avoid line breaks or unescaped `|` characters "
-    "inside table cells.\n"
-    "- Use short bullet points for key tradeoffs or buying advice when helpful, and use `###` "
-    "headings sparingly for clear sections."
 )
+# Price-like spec keys are dropped so they cannot contradict the catalog price field.
+_SKIPPED_SPEC_KEY_RE = re.compile(r"price|date first available|^stock$|^brand( name)?$", re.IGNORECASE)
 
 _TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _FALLBACK_HEADER_RE = re.compile(
     r"^\[(\d+)\]\s+(.+?)\s*\|\s*ID:\s*(.+?)\s*\|\s*Brand:\s*(.+?)\s*\|\s*"
     r"Category:\s*(.+?)\s*\|\s*Price:\s*(.+?)\s*\|\s*Rating:\s*(.+)$"
 )
-# Price-like spec keys are dropped so they cannot contradict the catalog price field.
-_SKIPPED_SPEC_KEY_RE = re.compile(r"price|date first available|^stock$|^brand( name)?$", re.IGNORECASE)
 
 
 def _is_table_separator_line(line: str) -> bool:
@@ -518,6 +514,7 @@ class GroundedFallbackClient(BaseLLMClient):
     """Deterministic extractive fallback used when no external LLM server is reachable."""
 
     provider = "fallback"
+
     @staticmethod
     def _parse_context_entries(context: str) -> list[dict[str, str]]:
         entries: list[dict[str, str]] = []
@@ -1019,8 +1016,6 @@ def _retrieve_for_rag(
     Follow-up questions are first condensed with `history` so they keep the prior topic.
     """
     query = condense_query(query, history)
-) -> list[dict[str, Any]]:
-    """Retrieve grounded products using hybrid search + inferred category/budget constraints."""
     constraints = extract_query_constraints(query)
     inferred_cat = constraints["category"]
     max_price = constraints["max_price"]
@@ -1116,6 +1111,7 @@ def _prepare_rag(
 def _final_fields(
     answer: str, products: list[dict[str, Any]], query: str, client: BaseLLMClient
 ) -> dict[str, Any]:
+    answer = normalize_markdown_answer(answer)
     grounding = analyze_grounding(answer, products, query=query)
     return {
         "answer": answer,
@@ -1195,10 +1191,3 @@ async def generate_answer_stream(
             yield {"event": "token", "data": {"token": chunk}}
 
     yield {"event": "done", "data": _final_fields("".join(parts).strip(), products, query, client)}
-    answer = normalize_markdown_answer(answer)
-    grounded = check_grounding(answer, retrieved_products)
-    return {
-        "answer": answer,
-        "retrieved_products": retrieved_products,
-        "grounded": grounded,
-    }
