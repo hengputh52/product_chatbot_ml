@@ -17,12 +17,20 @@ from catalogsearch import config
 from catalogsearch.deployment.retrieval import (
     MAX_PRICE_RE,
     ProductRetriever,
+    expand_query_aliases,
     extract_query_constraints,
     get_retriever,
 )
 from catalogsearch.preprocessing.text_pipeline import normalize_text, preprocess_tokens, tokenize
 
 logger = logging.getLogger(__name__)
+
+COMPARE_SPLIT_RE = re.compile(r"\s+(?:vs\.?|versus|and|or)\s+", re.I)
+COMPARE_PREFIX_RE = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+)?(?:compare|comparison\s+of|difference(?:s)?\s+between|"
+    r"which\s+is\s+better(?:\s+between)?|choose\s+between|should\s+i\s+(?:buy|get|pick))\s+",
+    re.I,
+)
 
 SYSTEM_PROMPT = (
     "You are CatalogSearch Assistant, an electronics shopping advisor. "
@@ -31,7 +39,10 @@ SYSTEM_PROMPT = (
     "making recommendations, and quote prices exactly as listed. "
     "Use the Specs and Features lines to answer technical questions. If a spec or feature "
     "is marked 'not listed in catalog' or is absent, say it is not listed in the catalog; "
-    "never guess it, and never invent specifications or products not in the context."
+    "never guess it, and never invent specifications or products not in the context. "
+    "If a specific model asked about by the user is not in the retrieved catalog context, "
+    "explicitly state that it is not currently in stock before comparing or suggesting the "
+    "closest available alternatives from the context."
 )
 
 NOT_LISTED = "not listed in catalog"
@@ -727,6 +738,49 @@ def condense_query(query: str, history: list[dict[str, str]] | None = None) -> s
     return _merge_follow_up(query, anchor)
 
 
+def split_comparison_query(query: str) -> list[str]:
+    """Split 'compare X and/vs Y' queries into separate product sub-queries."""
+    text = str(query or "").strip().rstrip("?!.")
+    has_explicit_vs = bool(re.search(r"\b(?:vs\.?|versus)\b", text, re.I))
+    stripped = COMPARE_PREFIX_RE.sub("", text).strip()
+    has_compare_prefix = stripped != text
+    if not (has_explicit_vs or has_compare_prefix):
+        return []
+    parts = [p.strip(" ,;:-") for p in COMPARE_SPLIT_RE.split(stripped) if p.strip(" ,;:-")]
+    return parts[:3] if len(parts) >= 2 else []
+
+
+def _retrieve_single_arm(
+    query: str,
+    retriever: ProductRetriever,
+    top_k: int,
+    inferred_cat: str | None,
+    max_price: float | None,
+) -> list[dict[str, Any]]:
+    expanded_query = expand_query_aliases(query)
+    candidates = retriever.retrieve(
+        query=expanded_query,
+        method="hybrid",
+        top_k=top_k,
+        category=inferred_cat,
+        max_price=max_price,
+    )
+    if not candidates and max_price is not None:
+        candidates = retriever.retrieve(
+            query=expanded_query,
+            method="hybrid",
+            top_k=top_k,
+            category=inferred_cat,
+        )
+    if not candidates:
+        candidates = retriever.retrieve(
+            query=expanded_query,
+            method="hybrid",
+            top_k=top_k,
+        )
+    return candidates
+
+
 def _retrieve_for_rag(
     query: str,
     retriever: ProductRetriever,
@@ -743,34 +797,45 @@ def _retrieve_for_rag(
     max_price = constraints["max_price"]
     budget_oriented = constraints["budget_oriented"]
 
-    # Normalize common singular typo ("window laptop" -> "windows laptop") for lexical matching
-    expanded_query = query
-    if "window " in f"{query.lower()} " and "windows" not in query.lower():
-        expanded_query = f"{query} windows"
+    # For comparison queries ("compare X and/vs Y"), retrieve each item separately and interleave
+    sub_queries = split_comparison_query(query)
+    if sub_queries:
+        per_arm_k = max(top_k, 4)
+        arm_results: list[list[dict[str, Any]]] = []
+        for sub_q in sub_queries:
+            sub_cat = extract_query_constraints(sub_q)["category"] or inferred_cat
+            arm_results.append(
+                _retrieve_single_arm(
+                    query=sub_q,
+                    retriever=retriever,
+                    top_k=per_arm_k,
+                    inferred_cat=sub_cat,
+                    max_price=max_price,
+                )
+            )
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for rank in range(per_arm_k):
+            for hits in arm_results:
+                if rank < len(hits):
+                    prod = hits[rank]
+                    pid = str(prod.get("product_id", ""))
+                    if pid and pid not in seen_ids:
+                        seen_ids.add(pid)
+                        merged.append(prod)
+                        if len(merged) >= top_k:
+                            return merged
+        if merged:
+            return merged[:top_k]
 
     candidate_k = max(top_k * 4, 20) if budget_oriented else top_k
-    candidates = retriever.retrieve(
-        query=expanded_query,
-        method="hybrid",
+    candidates = _retrieve_single_arm(
+        query=query,
+        retriever=retriever,
         top_k=candidate_k,
-        category=inferred_cat,
+        inferred_cat=inferred_cat,
         max_price=max_price,
     )
-
-    # Relax filters progressively if strict filtering yields too few matches
-    if not candidates and max_price is not None:
-        candidates = retriever.retrieve(
-            query=expanded_query,
-            method="hybrid",
-            top_k=candidate_k,
-            category=inferred_cat,
-        )
-    if not candidates:
-        candidates = retriever.retrieve(
-            query=expanded_query,
-            method="hybrid",
-            top_k=candidate_k,
-        )
 
     # When user asks for "budget" / "cheap" / "affordable", prioritize affordable relevant options
     if budget_oriented and len(candidates) > 1:

@@ -21,6 +21,10 @@ from catalogsearch.training.build_indices import (
 
 MAX_PRICE_RE = re.compile(r"\b(?:under|below|less\s+than|max|up\s+to)\s*\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)", re.I)
 BUDGET_CUE_RE = re.compile(r"\b(budget|cheap|cheapest|affordable|inexpensive|low\s*cost|entry[\s-]?level)\b", re.I)
+MAC_LAPTOP_ALIAS_RE = re.compile(
+    r"\b(mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac)\b",
+    re.I,
+)
 
 # Order matters: check accessories/peripherals before primary devices
 # (e.g. "laptop charger" -> charger, "iphone case" -> accessories, "power bank for laptop" -> power_bank)
@@ -29,15 +33,26 @@ CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("power_bank", re.compile(r"\b(power\s*bank|powerbank|portable\s+battery|external\s+battery)\b", re.I)),
     ("charger", re.compile(r"\b(charger|charging\s+adapter|gan\s+adapter|wall\s+adapter|usb[\s-]?c\s+cable|charging\s+cable)\b", re.I)),
     ("headphones", re.compile(r"\b(headphone|headphones|earbud|earbuds|earphone|earphones|airpods|headset|wh-1000xm\d|wf-1000xm\d|quietcomfort)\b", re.I)),
-    ("laptop", re.compile(r"\b(laptop|laptops|notebook|notebooks|macbook|ultrabook|chromebook|thinkpad|ideapad|zenbook|spectre|xps\s+1[3456])\b", re.I)),
+    ("pc", re.compile(r"\b(desktop|mini\s*pc|gaming\s+pc|workstation|imac|mac\s+mini|mac\s+studio)\b", re.I)),
+    ("laptop", re.compile(r"\b(laptop|laptops|notebook|notebooks|macbook|mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac|ultrabook|chromebook|thinkpad|ideapad|zenbook|spectre|xps\s+1[3456])\b", re.I)),
     ("phone", re.compile(r"\b(phone|phones|smartphone|smartphones|iphone|galaxy\s+s\d+|pixel\s+\d+|redmi|oneplus)\b", re.I)),
-    ("pc", re.compile(r"\b(desktop|mini\s*pc|gaming\s+pc|workstation)\b", re.I)),
     ("tablet", re.compile(r"\b(tablet|tablets|ipad)\b", re.I)),
     ("smartwatch", re.compile(r"\b(smartwatch|apple\s+watch|galaxy\s+watch)\b", re.I)),
     ("monitor", re.compile(r"\b(monitor|monitors)\b", re.I)),
     ("printer", re.compile(r"\b(printer|printers)\b", re.I)),
     ("speaker", re.compile(r"\b(speaker|speakers)\b", re.I)),
 )
+
+
+def expand_query_aliases(query: str) -> str:
+    """Expand common shorthand terms so lexical retrievers match catalog titles."""
+    expanded = str(query or "")
+    low = expanded.lower()
+    if "window " in f"{low} " and "windows" not in low:
+        expanded = f"{expanded} windows"
+    if MAC_LAPTOP_ALIAS_RE.search(low) and "macbook" not in low:
+        expanded = f"{expanded} macbook"
+    return expanded
 
 
 def extract_query_constraints(query: str) -> dict[str, Any]:
@@ -200,15 +215,16 @@ class ProductRetriever:
 
         bundle = self._ensure_loaded()
         products = bundle["products"]
+        search_query = expand_query_aliases(query)
 
         if method_low == "tfidf":
-            scores = self._tfidf_scores(query, bundle)
+            scores = self._tfidf_scores(search_query, bundle)
         elif method_low == "bm25":
-            scores = self._bm25_scores(query, bundle)
+            scores = self._bm25_scores(search_query, bundle)
         elif method_low == "dense":
-            scores = self._dense_scores(query, bundle)
+            scores = self._dense_scores(search_query, bundle)
         else:
-            scores = self._hybrid_scores(query, bundle)
+            scores = self._hybrid_scores(search_query, bundle)
             # Soft category boost when the query explicitly names a device type
             # (prevents accessories like phone cases from outranking actual phones in hybrid search)
             if category is None:
