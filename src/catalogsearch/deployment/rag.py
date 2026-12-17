@@ -867,21 +867,21 @@ async def generate_answer_stream(
     retriever: ProductRetriever | None = None,
     llm_client: BaseLLMClient | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Stream a grounded answer as events: `products`, then `token`*, then `done`.
+    """Stream a grounded answer as events: `sources`, then `token`*, then `done`.
 
     If the LLM fails (even mid-stream) a `fallback` event is emitted - clients must discard any
     text received so far - followed by the extractive fallback answer as `token` events.
     Each event is {'event': str, 'data': dict}; use `format_sse()` to serialize for HTTP.
     """
     products, context = _prepare_rag(query, history, top_k, retriever)
-    yield {"event": "products", "data": {"retrieved_products": products}}
+    yield {"event": "sources", "data": {"retrieved_products": products}}
 
     client = llm_client or _select_llm_client()
     parts: list[str] = []
     try:
         async for chunk in client.generate_stream(query=query, context=context, history=history):
             parts.append(chunk)
-            yield {"event": "token", "data": {"text": chunk}}
+            yield {"event": "token", "data": {"token": chunk}}
         if not "".join(parts).strip():
             raise ValueError("LLM returned an empty answer")
     except Exception as exc:
@@ -898,6 +898,6 @@ async def generate_answer_stream(
         yield {"event": "fallback", "data": {"reason": "llm_error", "failed_provider": failed_provider}}
         async for chunk in client.generate_stream(query=query, context=context, history=history):
             parts.append(chunk)
-            yield {"event": "token", "data": {"text": chunk}}
+            yield {"event": "token", "data": {"token": chunk}}
 
     yield {"event": "done", "data": _final_fields("".join(parts).strip(), products, query, client)}

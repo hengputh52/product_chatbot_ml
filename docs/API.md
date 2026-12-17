@@ -21,20 +21,34 @@ CORS_ORIGINS=http://localhost:3000,http://localhost:5173
 
 | Method | Endpoint | Purpose |
 |---|---|---|
+| `POST` | `/api/v1/auth/signup` | Register a new user account and receive `access_token` + `refresh_token` |
+| `POST` | `/api/v1/auth/login` | Sign in with email + password and receive `access_token` + `refresh_token` |
+| `POST` | `/api/v1/auth/refresh` | Rotate a refresh token for a fresh `access_token` + `refresh_token` |
+| `POST` | `/api/v1/auth/logout` | Revoke the provided `refresh_token` (or all sessions with `all_sessions: true`) |
+| `GET` | `/api/v1/auth/me` | Return the currently authenticated user profile *(Bearer JWT required)* |
+| `GET` | `/api/v1/conversations` | List the authenticated user's chat assistant conversations *(newest first)* |
+| `POST` | `/api/v1/conversations` | Start a new empty chat assistant conversation |
+| `GET` | `/api/v1/conversations/{conversation_id}` | Load a saved conversation and its ordered message history |
+| `PATCH` | `/api/v1/conversations/{conversation_id}` | Rename a saved conversation |
+| `DELETE` | `/api/v1/conversations/{conversation_id}` | Delete a saved conversation and its messages |
+| `GET` | `/api/v1/history/searches` | List the authenticated user's previous searches *(newest first)* |
+| `GET` | `/api/v1/history/searches/latest` | Fetch the user's **last previous search** for quick resume |
+| `DELETE` | `/api/v1/history/searches/{search_id}` | Delete a single search history item |
+| `DELETE` | `/api/v1/history/searches` | Clear all search history for the current user |
 | `GET` | `/api/v1/health` | Service readiness, version, model status, catalog size |
-| `POST` | `/api/v1/query` | **Primary endpoint**: classifies intent (`search` vs `info`) and routes to IR or RAG |
+| `POST` | `/api/v1/query` | **Primary endpoint**: classifies intent (`search` vs `info`) and routes to IR or RAG *(records search/chat history if authenticated)* |
 | `POST` | `/api/v1/classify` | Standalone ML intent prediction (`label`, `confidence`, `low_confidence`) |
-| `POST` | `/api/v1/search` | Direct product search (`tfidf` \| `bm25` \| `dense` \| `hybrid`) with optional `category` & `max_price` |
-| `POST` | `/api/v1/chat` | Direct RAG chatbot endpoint with optional `history` (follow-ups are rewritten using prior user turns) |
-| `POST` | `/api/v1/chat/stream` | Same as `/chat` but streams the answer as Server-Sent Events (see [Chat streaming](#chat-streaming-sse)) |
+| `POST` | `/api/v1/search` | Direct product search (`tfidf` \| `bm25` \| `dense` \| `hybrid`) with optional `category` & `max_price` *(records search history if authenticated)* |
+| `POST` | `/api/v1/chat` | Direct RAG chatbot endpoint with optional `history` (follow-ups are rewritten using prior user turns) & `conversation_id` |
+| `POST` | `/api/v1/chat/stream` | Same as `/chat` but streams the answer as Server-Sent Events (`text/event-stream`, see [Chat streaming](#chat-streaming-sse)) with optional `conversation_id` |
 | `GET` | `/api/v1/products` | Paginated catalog browse (`category`, `brand`, `min_price`, `max_price`, `sort`, `page`, `page_size`) |
 | `GET` | `/api/v1/products/{product_id}` | Single product detail (supports colons in IDs, e.g. `angkor_meas:15619`) |
 | `GET` | `/api/v1/categories` | Category list with counts and min/max prices for sidebar filters |
 | `GET` | `/api/v1/model/info` | Active versioned classifier artifact metadata and search index stats |
-| `GET` | `/api/v1/analytics` | Query log metrics, drift status, and low-confidence queries to relabel |
-| `POST` | `/api/v1/feedback` | Save a verified `(query, label)` correction to `data/labeled/intent_queries.csv` |
+| `GET` | `/api/v1/analytics` | Query log metrics, drift status, and low-confidence queries *(admin JWT or `X-API-Key`)* |
+| `POST` | `/api/v1/feedback` | Persist a verified `(query, label)` correction to Postgres `feedback_labels` or local CSV *(admin JWT or `X-API-Key`)* |
 
-*(Root aliases `/health`, `/query`, `/search`, `/chat`, `/analytics` also remain active for backwards compatibility.)*
+*(Root aliases `/health`, `/query`, `/search`, `/chat`, `/chat/stream`, `/analytics` also remain active for backwards compatibility.)*
 
 ---
 
@@ -82,6 +96,7 @@ export interface ChatResult {
   grounding: GroundingDetail;
   used_fallback: boolean;           // true when the answer is the extractive catalog summary, not an LLM
   provider: "openai" | "ollama" | "fallback";   // client that produced the answer
+  conversation_id?: string | null;
 }
 
 export interface QueryResponse {
@@ -91,6 +106,62 @@ export interface QueryResponse {
   route: "retrieval" | "rag";
   latency_ms: number;
   result: ProductItem[] | ChatResult;
+  conversation_id?: string | null;
+}
+
+export interface UserPublic {
+  id: string;
+  email: string;
+  display_name: string;
+  role: "user" | "admin";
+  created_at: string;
+}
+
+export interface AuthResponse {
+  user: UserPublic;
+  access_token: string;
+  refresh_token: string;
+  token_type: "bearer";
+  expires_in: number;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  message_count: number;
+  last_message_preview: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessageItem {
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+  retrieved_products: ProductItem[];
+  grounded: boolean | null;
+  created_at: string;
+}
+
+export interface ConversationDetail {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  messages: ChatMessageItem[];
+}
+
+export interface SearchHistoryItem {
+  id: number;
+  query: string;
+  intent: string | null;
+  route: string | null;
+  method: RetrievalMethod | null;
+  category: string | null;
+  max_price: number | null;
+  result_count: number;
+  conversation_id: string | null;
+  created_at: string;
 }
 ```
 
@@ -166,17 +237,17 @@ npx openapi-typescript http://127.0.0.1:8000/openapi.json -o src/types/catalogse
 
 | Event | `data` payload | Client action |
 |---|---|---|
-| `products` | `{ retrieved_products: ProductItem[] }` | Render the product cards immediately |
-| `token` | `{ text: string }` (repeated) | Append `text` to the answer bubble |
+| `sources` | `{ retrieved_products: ProductItem[], conversation_id? }` | Render the product cards immediately |
+| `token` | `{ token: string }` (repeated) | Append `token` to the answer bubble |
 | `fallback` | `{ reason: "llm_error", failed_provider: string }` *(only if the LLM fails)* | **Clear** the answer text received so far; the extractive answer follows as new `token` events |
-| `done` | `{ answer, grounded, grounding, used_fallback, provider }` | Replace the bubble with `answer`, show the grounded badge |
+| `done` | `{ answer, grounded, grounding, used_fallback, provider, conversation_id? }` | Replace the bubble with `answer`, show the grounded badge |
 
 ```ts
 export async function streamChat(
   query: string,
   history: ChatTurn[],
   on: {
-    products?: (p: ProductItem[]) => void;
+    sources?: (p: ProductItem[]) => void;
     token?: (text: string) => void;
     reset?: () => void;
     done?: (r: Omit<ChatResult, "retrieved_products">) => void;
@@ -201,8 +272,8 @@ export async function streamChat(
       buffer = buffer.slice(end + 2);
       const event = /^event: (.+)$/m.exec(frame)?.[1];
       const data = JSON.parse(/^data: (.+)$/m.exec(frame)?.[1] ?? "{}");
-      if (event === "products") on.products?.(data.retrieved_products);
-      else if (event === "token") on.token?.(data.text);
+      if (event === "sources") on.sources?.(data.retrieved_products);
+      else if (event === "token") on.token?.(data.token);
       else if (event === "fallback") on.reset?.();
       else if (event === "done") on.done?.(data);
     }
@@ -211,6 +282,6 @@ export async function streamChat(
 ```
 
 Backend note: `generate_answer_stream()` in `deployment/rag.py` yields `{"event", "data"}` dicts and
-`format_sse()` turns each into a frame, so the route is a thin
-`StreamingResponse(..., media_type="text/event-stream")` wrapper (`api.py`, owned by the backend lead).
-Call `close_http_client()` from the app shutdown hook to release the shared LLM connection pool.
+`api.py` (`_stream_chat_events`) serializes each one as an SSE frame, adding `conversation_id` to `sources`
+and `done` for signed-in users. Call `close_http_client()` from the app shutdown hook to release the shared
+LLM connection pool.
