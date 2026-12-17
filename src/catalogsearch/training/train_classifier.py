@@ -62,7 +62,12 @@ def _make_estimator(
     """
     base = _make_base_estimator(model_name, random_state=random_state)
     if calibrate or model_name.lower() == "svm":
-        return CalibratedClassifierCV(estimator=base, cv=CALIBRATION_CV_FOLDS, method="sigmoid")
+        return CalibratedClassifierCV(
+            estimator=base,
+            cv=CALIBRATION_CV_FOLDS,
+            method="sigmoid",
+            ensemble=False,
+        )
     return base
 
 
