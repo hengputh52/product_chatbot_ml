@@ -9,13 +9,27 @@ import logging
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import httpx
 
 from catalogsearch import config
 from catalogsearch.data_collection.label_queries import load_intent_dataset
 from catalogsearch.deployment import api as api_mod
 from catalogsearch.deployment.api import INTERNAL_SERVER_ERROR_DETAIL, app, create_app
 from catalogsearch.deployment.predict import IntentClassifierService
-from catalogsearch.deployment.rag import GroundedFallbackClient, check_grounding, generate_answer
+from catalogsearch.deployment.rag import (
+    GroundedFallbackClient,
+    OllamaClient,
+    OpenAIClient,
+    analyze_grounding,
+    check_grounding,
+    close_http_client,
+    condense_query,
+    format_product_context,
+    format_sse,
+    generate_answer,
+    generate_answer_stream,
+    get_http_client,
+)
 from catalogsearch.deployment.retrieval import ProductRetriever
 from catalogsearch.deployment.router import route_query
 from catalogsearch.preprocessing.clean_products import clean_product_record
@@ -33,6 +47,7 @@ def _sample_retriever() -> ProductRetriever:
                 "category": "headphones",
                 "price": 279.0,
                 "rating": 4.8,
+                "specs": {"Battery Life": "30 hours", "Connectivity": "Bluetooth 5.2"},
                 "source": "test",
             }
         ),
@@ -69,6 +84,7 @@ def _sample_retriever() -> ProductRetriever:
                 "category": "laptop",
                 "price": 1199.0,
                 "rating": 4.6,
+                "specs": {"RAM": "16 GB DDR5", "Processor": "AMD Ryzen 9", "Price (as shown)": "KHR 4,000,000"},
                 "source": "test",
             }
         ),
@@ -119,6 +135,374 @@ def test_rag_pipeline_produces_grounded_answer():
     )
     assert laptop_res["retrieved_products"][0]["category"] == "laptop"
     assert "nan/5" not in laptop_res["answer"].lower()
+
+
+def test_context_includes_specs_and_features():
+    retriever = _sample_retriever()
+    sony = retriever.retrieve("sony wh-1000xm5", top_k=1)
+    context = format_product_context(sony)
+    assert "Specs: Battery Life: 30 hours; Connectivity: Bluetooth 5.2" in context
+
+    # Features come from the product record (list or ';'-separated string)
+    with_features = format_product_context(
+        [{**sony[0], "features": ["Active noise cancelling", "Multipoint pairing"]}]
+    )
+    assert "Features: Active noise cancelling; Multipoint pairing" in with_features
+    as_string = format_product_context([{**sony[0], "features": "Fast charge; 30h battery"}])
+    assert "Features: Fast charge; 30h battery" in as_string
+
+    # Priority specs first, price-like specs dropped so they cannot contradict the price field
+    laptop = [p for p in retriever.retrieve("asus rog laptop", top_k=4) if p["product_id"] == "p_laptop"]
+    laptop_context = format_product_context(laptop)
+    assert "RAM: 16 GB DDR5" in laptop_context and "Processor: AMD Ryzen 9" in laptop_context
+    assert "KHR" not in laptop_context
+
+
+def test_context_marks_missing_specs_and_truncates_long_text():
+    no_specs = format_product_context([{"product_id": "x1", "title": "Mystery Phone", "price": 10.0}])
+    assert "Specs: not listed in catalog" in no_specs
+    assert "Features: not listed in catalog" in no_specs
+
+    long_desc = "word " * 400
+    context = format_product_context([{"product_id": "x2", "title": "Long", "description": long_desc}])
+    summary = context.split("Summary: ", 1)[1]
+    assert 400 < len(summary) <= 504 and summary.endswith("...")
+
+
+def _laptop_shop_retriever() -> ProductRetriever:
+    def item(pid, title, brand, category, price, desc):
+        return clean_product_record(
+            {
+                "product_id": pid,
+                "title": title,
+                "description": desc,
+                "brand": brand,
+                "category": category,
+                "price": price,
+                "rating": 4.5,
+                "source": "test",
+            }
+        )
+
+    return ProductRetriever.from_products(
+        [
+            item("l_cheap", "Lenovo IdeaPad 5 Laptop 16GB RAM", "Lenovo", "laptop", 749.0, "Great laptop for programming and coding."),
+            item("l_pro", "ASUS ROG Gaming Laptop RTX 4060", "ASUS", "laptop", 1199.0, "High performance laptop for programming."),
+            item("p_sony", "Sony WH-1000XM5 Wireless Headphones", "Sony", "headphones", 279.0, "Noise cancelling headphones."),
+            item("p_charger", "Anker 65W USB-C Fast Charger", "Anker", "charger", 35.0, "Compact GaN charger."),
+        ]
+    )
+
+
+def test_condense_query_rewrites_follow_ups():
+    history = [
+        {"role": "user", "content": "best laptop for programming"},
+        {"role": "assistant", "content": "Consider the Lenovo IdeaPad 5."},
+    ]
+    assert condense_query("what about under $800?", history) == "laptop for programming under $800"
+    # Later price replaces the earlier one across a longer conversation
+    longer = history + [{"role": "user", "content": "what about under $800?"}]
+    assert condense_query("what about under $1000", longer) == "laptop for programming under $1000"
+    assert condense_query("with 16GB RAM", history) == "laptop for programming with 16GB RAM"
+
+    # Standalone queries, topic switches and missing history are left untouched
+    assert condense_query("how does noise cancelling work?", history) == "how does noise cancelling work?"
+    assert condense_query("what about a cheap phone?", history) == "what about a cheap phone?"
+    assert condense_query("what about under $800?", None) == "what about under $800?"
+    assert condense_query("what about under $800?", [{"role": "user", "content": "hello"}]) == (
+        "what about under $800?"
+    )
+
+
+def test_rag_follow_up_keeps_prior_topic_category():
+    retriever = _laptop_shop_retriever()
+    history = [
+        {"role": "user", "content": "best laptop for programming"},
+        {"role": "assistant", "content": "The ASUS ROG laptop is a strong option."},
+    ]
+    follow_up = asyncio.run(
+        generate_answer(
+            "what about cheaper under $800?",
+            history=history,
+            top_k=3,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert follow_up["retrieved_products"]
+    assert all(p["category"] == "laptop" for p in follow_up["retrieved_products"])
+    assert follow_up["retrieved_products"][0]["product_id"] == "l_cheap"
+
+    # Without history the same follow-up has no topic and drifts to other categories
+    no_history = asyncio.run(
+        generate_answer(
+            "what about cheaper under $800?",
+            top_k=3,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert any(p["category"] != "laptop" for p in no_history["retrieved_products"])
+
+
+GROUNDING_PRODUCTS = [
+    {
+        "product_id": "p_sony",
+        "title": "Sony WH-1000XM5 Wireless ANC Headphones",
+        "brand": "Sony",
+        "category": "headphones",
+        "price": 279.0,
+        "description": "Premium active noise cancelling Bluetooth headphones.",
+        "specs": {"Battery Life": "30 hours"},
+    },
+    {
+        "product_id": "amazon:B003VN2Q5A",
+        "title": "ASUS ROG Gaming Laptop RTX 4060 16GB RAM",
+        "brand": "ASUS",
+        "category": "laptop",
+        "price": 1199.0,
+        "description": "High performance gaming laptop.",
+        "specs": {"RAM": "16 GB DDR5"},
+    },
+]
+
+
+def test_grounding_accepts_answers_supported_by_retrieved_products():
+    answers = [
+        "I recommend the Sony WH-1000XM5 at $279 for noise cancelling, with a 30 hours battery.",
+        "Go with the Sony WH1000XM5 ($279.00).",  # model code without the hyphen
+        "The ASUS ROG Gaming Laptop is $1,199 with 16GB RAM and an RTX 4060.",
+        "Option [1] is $279 and option [2] is $1,199.",  # context index references
+        "1. **Sony WH-1000XM5** - $279\n2. **ASUS ROG Gaming Laptop** - $1,199",
+        "See amazon:B003VN2Q5A for gaming; it runs Microsoft Windows.",
+    ]
+    for answer in answers:
+        detail = analyze_grounding(answer, GROUNDING_PRODUCTS)
+        assert detail["grounded"] is True, (answer, detail)
+        assert detail["reason"] == "ok"
+        assert detail["cited_product_ids"]
+        assert check_grounding(answer, GROUNDING_PRODUCTS) is True
+
+    both = analyze_grounding("Sony WH-1000XM5 ($279) vs ASUS ROG Gaming Laptop ($1,199).", GROUNDING_PRODUCTS)
+    assert both["cited_product_ids"] == ["p_sony", "amazon:B003VN2Q5A"]
+    assert both["unsupported_prices"] == [] and both["unsupported_products"] == []
+
+
+def test_grounding_rejects_hallucinated_products():
+    cases = {
+        "I recommend the Sony WH-1000XM6 for travel.": "WH-1000XM6",  # wrong model number
+        "The Bose QuietComfort Ultra beats the Sony WH-1000XM5.": "Bose QuietComfort Ultra",  # not retrieved
+        "Try the Apple iPhone 16 Pro, or the Sony WH-1000XM5.": "Apple iPhone 16 Pro",
+        "The ASUS ROG Gaming Laptop RTX 4090 is great.": "RTX 4090",  # wrong spec variant
+        "Sony WH-1000XM5 is solid; also see amazon:ZZ999.": "amazon:ZZ999",  # unknown product id
+        "Sony WH-1000XM5 [7] is solid.": "[7]",  # context index out of range
+    }
+    for answer, expected in cases.items():
+        detail = analyze_grounding(answer, GROUNDING_PRODUCTS)
+        assert detail["grounded"] is False, answer
+        assert detail["reason"] == "unsupported_product"
+        assert expected in detail["unsupported_products"], (answer, detail)
+        assert check_grounding(answer, GROUNDING_PRODUCTS) is False
+
+    # Retrieved context only has the headphones, so a laptop recommendation is not grounded
+    laptop_only = analyze_grounding("The ASUS ROG Gaming Laptop is great.", GROUNDING_PRODUCTS[:1])
+    assert laptop_only["grounded"] is False and laptop_only["cited_product_ids"] == []
+
+
+def test_grounding_rejects_fabricated_prices():
+    fake = analyze_grounding("The Sony WH-1000XM5 costs $199 right now.", GROUNDING_PRODUCTS)
+    assert fake["grounded"] is False
+    assert fake["reason"] == "unsupported_price"
+    assert fake["unsupported_prices"] == [199.0]
+    assert fake["cited_product_ids"] == ["p_sony"]  # the product is real, only the price is wrong
+
+    # A real price attached to the wrong product is also rejected
+    swapped = analyze_grounding("The Sony WH-1000XM5 costs $1,199.", GROUNDING_PRODUCTS)
+    assert swapped["grounded"] is False and swapped["unsupported_prices"] == [1199.0]
+
+    # Small rounding is tolerated; larger drift is not
+    assert check_grounding("Sony WH-1000XM5 for about $280.", GROUNDING_PRODUCTS) is True
+    assert check_grounding("Sony WH-1000XM5 for about $300.", GROUNDING_PRODUCTS) is False
+
+    # A budget the user typed may be repeated, but an invented amount may not
+    budget = "Within your $800 budget I found nothing better than the Sony WH-1000XM5 at $279."
+    assert check_grounding(budget, GROUNDING_PRODUCTS, query="headphones under $800") is True
+    assert check_grounding(budget, GROUNDING_PRODUCTS) is False
+
+
+def test_grounding_edge_cases_and_rag_payload():
+    assert analyze_grounding("", GROUNDING_PRODUCTS)["reason"] == "empty_answer"
+    assert analyze_grounding("Sony WH-1000XM5", [])["reason"] == "no_products"
+    generic = analyze_grounding("Wireless gaming headphones are great.", GROUNDING_PRODUCTS)
+    assert generic["grounded"] is False and generic["reason"] == "no_product_cited"
+
+    res = asyncio.run(
+        generate_answer(
+            "which headphones have active noise cancelling?",
+            top_k=2,
+            retriever=_sample_retriever(),
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert res["grounded"] is res["grounding"]["grounded"] is True
+    assert res["grounding"]["cited_product_ids"]
+    assert res["grounding"]["unsupported_prices"] == [] and res["grounding"]["unsupported_products"] == []
+
+
+ANSWER_CHUNKS = ["The Sony ", "WH-1000XM5 at ", "$279 offers active ", "noise cancelling."]
+ANSWER_TEXT = "".join(ANSWER_CHUNKS)
+RAG_QUERY = "which headphones have active noise cancelling?"
+
+
+def _mock_openai(handler, requests: list | None = None) -> OpenAIClient:
+    def recording(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(json.loads(request.content))
+        return handler(request)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
+    return OpenAIClient(api_key="k", model="m", base_url="http://llm.test/v1", timeout=5, http_client=http_client)
+
+
+def _openai_json(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT}}]})
+
+
+def _openai_sse(_request: httpx.Request) -> httpx.Response:
+    deltas = [{"role": "assistant"}, *({"content": c} for c in ANSWER_CHUNKS)]  # first frame has no text
+    frames = [f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas]
+    body = "".join([*frames, "data: [DONE]\n\n"])
+    return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+
+
+def _openai_error(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(500, json={"error": "boom"})
+
+
+class _DroppedStream(httpx.AsyncByteStream):
+    """Streams one SSE token and then loses the connection."""
+
+    async def __aiter__(self):
+        yield f"data: {json.dumps({'choices': [{'delta': {'content': 'The Sony '}}]})}\n\n".encode()
+        raise httpx.ReadError("connection dropped")
+
+
+def _collect(stream) -> list[dict]:
+    async def run():
+        return [event async for event in stream]
+
+    return asyncio.run(run())
+
+
+def test_shared_http_client_is_pooled_and_reusable():
+    async def run():
+        first = get_http_client()
+        assert get_http_client() is first  # one pool for all requests
+        await close_http_client()
+        assert first.is_closed
+        second = get_http_client()
+        assert second is not first and not second.is_closed
+        await close_http_client()
+
+        # A client reuses its (injected/shared) pool across requests instead of opening a new one each time
+        client = _mock_openai(_openai_json)
+        assert await client.generate("q", "ctx") == ANSWER_TEXT
+        assert await client.generate("q", "ctx") == ANSWER_TEXT
+        assert client._http().is_closed is False
+        await client._http().aclose()
+
+    asyncio.run(run())
+
+
+def test_generate_answer_reports_provider_and_fallback():
+    retriever = _sample_retriever()
+    requests: list[dict] = []
+    llm = asyncio.run(
+        generate_answer(
+            RAG_QUERY,
+            history=[{"role": "user", "content": "hi"}],
+            top_k=2,
+            retriever=retriever,
+            llm_client=_mock_openai(_openai_json, requests),
+        )
+    )
+    assert llm["provider"] == "openai" and llm["used_fallback"] is False
+    assert llm["answer"] == ANSWER_TEXT and llm["grounded"] is True
+    # prompt carries the history turn plus catalog specs for the model to use
+    assert requests[0]["messages"][1] == {"role": "user", "content": "hi"}
+    assert "Specs: Battery Life: 30 hours" in requests[0]["messages"][-1]["content"]
+
+    # Provider error -> observable fallback instead of a silent one
+    failed = asyncio.run(
+        generate_answer(RAG_QUERY, top_k=2, retriever=retriever, llm_client=_mock_openai(_openai_error))
+    )
+    assert failed["provider"] == "fallback" and failed["used_fallback"] is True
+    assert failed["retrieved_products"] and failed["grounded"] is True
+
+    extractive = asyncio.run(
+        generate_answer(RAG_QUERY, top_k=2, retriever=retriever, llm_client=GroundedFallbackClient())
+    )
+    assert extractive["provider"] == "fallback" and extractive["used_fallback"] is True
+
+
+def test_generate_answer_stream_emits_products_tokens_done():
+    events = _collect(
+        generate_answer_stream(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=_mock_openai(_openai_sse))
+    )
+    names = [e["event"] for e in events]
+    assert names[0] == "sources" and names[-1] == "done"
+    assert names[1:-1] == ["token"] * len(ANSWER_CHUNKS)
+    assert events[0]["data"]["retrieved_products"][0]["product_id"] == "p_sony"
+    assert [e["data"]["token"] for e in events if e["event"] == "token"] == ANSWER_CHUNKS
+
+    done = events[-1]["data"]
+    assert done["answer"] == ANSWER_TEXT.strip()
+    assert done["grounded"] is True and done["provider"] == "openai" and done["used_fallback"] is False
+    assert done["grounding"]["cited_product_ids"] == ["p_sony"]
+
+
+def test_generate_answer_stream_recovers_when_llm_drops_mid_stream():
+    def dropped(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_DroppedStream())
+
+    events = _collect(
+        generate_answer_stream(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=_mock_openai(dropped))
+    )
+    names = [e["event"] for e in events]
+    assert names[:3] == ["sources", "token", "fallback"]  # client must discard text before `fallback`
+    assert events[2]["data"] == {"reason": "llm_error", "failed_provider": "openai"}
+    assert names[-1] == "done" and names.count("token") > 1
+    done = events[-1]["data"]
+    assert done["used_fallback"] is True and done["provider"] == "fallback"
+    assert done["answer"] == "".join(e["data"]["token"] for e in events[3:-1]).strip()
+
+    # Plain fallback client streams the same events without a `fallback` marker
+    plain = _collect(
+        generate_answer_stream(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=GroundedFallbackClient())
+    )
+    assert "fallback" not in [e["event"] for e in plain] and plain[-1]["data"]["used_fallback"] is True
+
+
+def test_ollama_stream_and_sse_formatting():
+    ndjson = "\n".join(
+        json.dumps(line)
+        for line in [
+            {"message": {"content": "Hello "}, "done": False},
+            {"message": {"content": "there"}, "done": False},
+            {"message": {"content": ""}, "done": True},
+        ]
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=ndjson.encode()))
+    ollama = OllamaClient(host="http://ollama.test", timeout=5, http_client=httpx.AsyncClient(transport=transport))
+
+    async def run():
+        return [chunk async for chunk in ollama.generate_stream("q", "ctx")]
+
+    assert asyncio.run(run()) == ["Hello ", "there"]
+
+    frame = format_sse({"event": "token", "data": {"token": "line1\nline2 \u2713", "price": float("nan")}})
+    assert frame.startswith("event: token\ndata: ") and frame.endswith("\n\n")
+    assert json.loads(frame.split("data: ", 1)[1]) == {"token": "line1\nline2 \u2713", "price": None}
 
 
 def test_router_dispatches_search_and_info(tmp_path: Path):
@@ -409,12 +793,36 @@ def test_api_500_hides_internal_exceptions(monkeypatch, caplog):
     assert any("SENSITIVE_POSTGRES_DSN_LEAK" in rec.exc_text or "Unhandled error" in rec.message for rec in caplog.records if rec.exc_text or rec.message)
 
 
+def test_api_chat_stream_serves_real_rag_stream(monkeypatch):
+    from catalogsearch.deployment import rag as rag_mod
+
+    monkeypatch.setattr(rag_mod, "get_retriever", _sample_retriever)
+    monkeypatch.setattr(rag_mod, "_select_llm_client", lambda provider=None: GroundedFallbackClient())
+
+    with TestClient(create_app()) as client:
+        resp = client.post("/api/v1/chat/stream", json={"query": "best anc headphones", "top_k": 2})
+
+    assert resp.status_code == 200
+    events = _parse_sse_events(resp.text)
+    names = [name for name, _ in events]
+    assert names[0] == "sources" and names[-1] == "done"
+    assert events[0][1]["retrieved_products"][0]["product_id"] == "p_sony"
+    streamed = "".join(data["token"] for name, data in events if name == "token").strip()
+    done = events[-1][1]
+    assert streamed == done["answer"] != ""
+    assert done["grounded"] is True
+    assert done["grounding"]["cited_product_ids"] == ["p_sony"]
+    assert done["provider"] == "fallback" and done["used_fallback"] is True
+
+
 def test_api_chat_stream_sse_fallback_and_member3_hook(monkeypatch):
     from catalogsearch.deployment import rag as rag_mod
 
     test_app = create_app()
     with TestClient(test_app) as client:
-        # 1. Default adapter (using generate_answer when generate_answer_stream is not yet merged)
+        # 1. Adapter path (used when rag has no `generate_answer_stream`): wraps `generate_answer`
+        monkeypatch.delattr(rag_mod, "generate_answer_stream")
+
         async def _fake_generate_answer(query: str, history=None, top_k: int = 5):
             return {
                 "answer": "Consider Sony WH-1000XM5 for ANC.",
