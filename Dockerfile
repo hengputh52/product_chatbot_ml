@@ -16,6 +16,11 @@ RUN grep -vE '^\s*(-e\s|\#|$)' requirements.prod.txt > /tmp/reqs-third-party.txt
 COPY src ./src
 RUN pip install --no-cache-dir --no-deps -e .
 
+# Cache the ONNX encoder at build time so serving needs no model download.
+ENV FASTEMBED_CACHE_PATH=/opt/fastembed
+RUN python -c "from catalogsearch.training.build_indices import ONNX_MODEL, embedding_model; from catalogsearch.deployment.retrieval import cross_encoder; embedding_model(ONNX_MODEL); cross_encoder()"
+ENV HF_HUB_OFFLINE=1
+
 COPY data/labeled ./data/labeled
 COPY data/processed/indices ./data/processed/indices
 COPY db ./db
