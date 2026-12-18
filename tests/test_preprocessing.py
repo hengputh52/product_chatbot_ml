@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
+import pytest
+
+from catalogsearch.deployment.retrieval import ProductRetriever, expand_query_aliases, extract_query_constraints
+from catalogsearch.training.build_indices import build_all_indices, build_indices_in_memory, load_indices
 
 from catalogsearch.preprocessing.clean_products import (
     clean_product_record,
@@ -123,3 +129,105 @@ def test_split_intent_dataset_stratifies():
     assert len(X_tr) == 16
     assert len(X_te) == 4
     assert set(y_te.unique()) == {"search", "info"}
+
+
+@pytest.fixture(scope="module")
+def search_catalog():
+    rows = [
+        ("phone", "Apple iPhone 15 Pro Max", "phone", 650),
+        ("case", "Protective Case for Apple iPhone 15 Pro Max", "smartphone", 8),
+        ("sony", "Sony WH-1000XM5", "headphones", 299),
+        ("cheap", "Acer Notebook", "laptop", 350),
+        ("edge", "Dell Laptop", "laptop", 500),
+        ("unknown", "Dell Laptop no price", "laptop", None),
+        ("expensive", "Dell Laptop premium", "laptop", 1450),
+        ("desktop", "Dell workstation", "computer", 450),
+        ("cable", "USB-C 3-in-1 cable", "accessories", 12),
+        ("ev", "60kW EV Charging Station", "charger", 4834),
+        ("router", "VPN Router Cisco RV325", "accessories", 200),
+    ]
+    products = [clean_product_record(dict(product_id=id_, title=title, category=cat, price=price))
+                for id_, title, cat, price in rows]
+    products[0].update(features=["Face ID"], description="screen " * 140)
+    return build_indices_in_memory(products, dense_backend="svd")
+
+
+def test_index_contains_model_codes_metadata_and_only_consumer_items(search_catalog):
+    words = search_catalog["tfidf_vectorizer"].vocabulary_
+    assert {"wh-1000xm5", "wh1000xm5", "usb-c", "usbc", "3-in-1", "3in1"} <= words.keys()
+    assert "for" not in words
+    records = {p["product_id"]: p for p in search_catalog["products"]}
+    assert not {"router", "ev"}.intersection(records)
+    flagged = {p["product_id"] for p in search_catalog["catalog_records"] if p["catalog_outlier"]}
+    assert flagged == {"router", "ev"}
+    assert records["phone"]["features"] == ["Face ID"]
+    assert len(records["phone"]["description"]) == 980
+
+
+@pytest.mark.parametrize("method", ["tfidf", "bm25", "dense", "hybrid"])
+def test_constraints_accessories_and_typos(search_catalog, method):
+    retriever = ProductRetriever(bundle=search_catalog)
+
+    def ids(query, **filters):
+        return [p["product_id"] for p in retriever.retrieve(query, method=method, **filters)]
+
+    assert ids("iphone 15 pro max") == ["phone"]
+    assert ids("ifone 15 pro") == ["phone"]
+    assert ids("soni wh1000xm5") == ["sony"]
+    assert ids("case for iphone 15 pro") == ["case"]
+    assert ids("laptop under 500") == ["cheap"]
+    assert set(ids("best laptop under $1,000")) == {"cheap", "edge"}
+    assert ids("Dell notebook between $350 and $500") == ["edge"]
+    assert ids("cheap pc under 500") == ["desktop"]
+    assert ids("laptop under $20") == []
+    assert ids("laptop", min_price=600, brand="Dell") == ["expensive"]
+    assert ids("Asus laptop under $500") == ["cheap"]  # relax inferred brand only
+
+
+def test_price_bounds_do_not_consume_model_storage():
+    assert extract_query_constraints("iPhone 15 Pro Max 256GB")["max_price"] is None
+    assert extract_query_constraints("PC under $1,099.99")["max_price"] == 1099.99
+
+
+def test_budget_breaks_ties_and_never_exceeds_explicit_limit():
+    retriever = ProductRetriever.from_products([
+        dict(product_id=str(price), title="Student laptop", category="laptop", price=price)
+        for price in (400, 350, 550)
+    ])
+    hits = retriever.retrieve("cheap laptop under 500")
+    assert [hit["price"] for hit in hits] == [350, 400]
+
+
+def test_full_catalog_and_search_rows_stay_aligned_after_reload(tmp_path):
+    records = [
+        {"product_id": "bundled", "category": "headphones", "title": "Galaxy Buds (Free Case)"},
+        {"product_id": "ev", "category": "charger", "title": "EV Charging Station"},
+        {"product_id": "case", "category": "phone", "title": "Clear case for iPhone"},
+        {"product_id": "buds", "category": "headphones", "title": "Earbuds with Charging Case"},
+    ]
+    source = tmp_path / "products.json"
+    source.write_text(json.dumps(records))
+    directory = build_all_indices(source, tmp_path / "indices", dense_backend="svd")
+    catalog = json.loads((directory / "catalog_records.json").read_text())
+    assert [row["category"] for row in catalog] == [row["category"] for row in records]
+    assert [row["product_id"] for row in catalog if row["catalog_outlier"]] == ["ev"]
+
+    bundle = load_indices(directory)
+    assert [(p["product_id"], p["category"]) for p in bundle["products"]] == [
+        ("bundled", "headphones"), ("case", "accessories"), ("buds", "headphones"),
+    ]
+    assert bundle["tfidf_matrix"].shape[0] == bundle["dense_embeddings"].shape[0] == 3
+    assert ProductRetriever(bundle).retrieve("clear case", method="tfidf")[0]["product_id"] == "case"
+
+
+def test_component_brand_and_mac_aliases_preserve_device_matches():
+    retriever = ProductRetriever.from_products([
+        dict(product_id="nuc", title="ASUS NUC mini PC Intel i7", brand="ASUS", category="pc"),
+        dict(product_id="apple", title="Apple MacBook Air", brand="Apple", category="laptop"),
+        dict(product_id="intel", title="Intel desktop workstation", brand="Intel", category="pc"),
+    ])
+    assert "nuc" in {p["product_id"] for p in retriever.retrieve("Intel NUC mini PC")}
+    assert retriever.retrieve("mac air")[0]["product_id"] == "apple"
+    assert extract_query_constraints("mac mini m2")["category"] == "pc"
+    assert "windows" in expand_query_aliases("budget window laptop")
+    assert extract_query_constraints("portable charger battery pack")["category"] == "power_bank"

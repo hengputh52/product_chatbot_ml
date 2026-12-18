@@ -2,24 +2,35 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from functools import cached_property, lru_cache
 import math
+import os
+from pathlib import Path
 import re
 from typing import Any
 
 import numpy as np
+from rapidfuzz import process
+from rapidfuzz.distance import DamerauLevenshtein
+from scipy.stats import rankdata
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import normalize
 
 from catalogsearch import config
-from catalogsearch.preprocessing.text_pipeline import preprocess_text, preprocess_tokens
+from catalogsearch.preprocessing.clean_products import BRAND_PATTERNS
+from catalogsearch.preprocessing.text_pipeline import TOKEN_RE, lexical_query_tokens
 from catalogsearch.training.build_indices import (
     build_all_indices,
     build_indices_in_memory,
+    embedding_model,
     load_indices,
+    semantic_passage,
 )
 
-MAX_PRICE_RE = re.compile(r"\b(?:under|below|less\s+than|max|up\s+to)\s*\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)", re.I)
+AMOUNT = r"\s*\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)(?!\w|[,.]\d)"
+MAX_PRICE_RE = re.compile(r"\b(under|below|less\s+than|max(?:imum)?|up\s+to)" + AMOUNT, re.I)
+MIN_PRICE_RE = re.compile(r"\b(over|above|more\s+than|at\s+least|min(?:imum)?)" + AMOUNT, re.I)
+RANGE_RE = re.compile(r"\bbetween" + AMOUNT + r"\s+and" + AMOUNT, re.I)
 BUDGET_CUE_RE = re.compile(r"\b(budget|cheap|cheapest|affordable|inexpensive|low\s*cost|entry[\s-]?level)\b", re.I)
 MAC_LAPTOP_ALIAS_RE = re.compile(
     r"\b(mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac)\b",
@@ -29,11 +40,11 @@ MAC_LAPTOP_ALIAS_RE = re.compile(
 # Order matters: check accessories/peripherals before primary devices
 # (e.g. "laptop charger" -> charger, "iphone case" -> accessories, "power bank for laptop" -> power_bank)
 CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("accessories", re.compile(r"\b(case|cover|strap|stand|keyboard|mouse|sleeve|bag|screen\s+protector)\b", re.I)),
-    ("power_bank", re.compile(r"\b(power\s*bank|powerbank|portable\s+battery|external\s+battery)\b", re.I)),
+    ("accessories", re.compile(r"\b(cases?|covers?|straps?|stands?|cables?|keyboards?|mouse|sleeves?|bags?|screen\s+protectors?)\b", re.I)),
+    ("power_bank", re.compile(r"\b(power\s*bank|powerbank|portable\s+(?:battery|charger)|external\s+battery|battery\s+pack)\b", re.I)),
     ("charger", re.compile(r"\b(charger|charging\s+adapter|gan\s+adapter|wall\s+adapter|usb[\s-]?c\s+cable|charging\s+cable)\b", re.I)),
-    ("headphones", re.compile(r"\b(headphone|headphones|earbud|earbuds|earphone|earphones|airpods|headset|wh-1000xm\d|wf-1000xm\d|quietcomfort)\b", re.I)),
-    ("pc", re.compile(r"\b(desktop|mini\s*pc|gaming\s+pc|workstation|imac|mac\s+mini|mac\s+studio)\b", re.I)),
+    ("headphones", re.compile(r"\b(headphone|headphones|earbud|earbuds|earphone|earphones|airpods|headset|wh-?1000xm\d|wf-?1000xm\d|quietcomfort)\b", re.I)),
+    ("pc", re.compile(r"\b(pcs?|desktop|mini\s*pc|gaming\s+pc|workstation|imac|mac\s+mini|mac\s+studio)\b", re.I)),
     ("laptop", re.compile(r"\b(laptop|laptops|notebook|notebooks|macbook|mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac|ultrabook|chromebook|thinkpad|ideapad|zenbook|spectre|xps\s+1[3456])\b", re.I)),
     ("phone", re.compile(r"\b(phone|phones|smartphone|smartphones|iphone|galaxy\s+s\d+|pixel\s+\d+|redmi|oneplus)\b", re.I)),
     ("tablet", re.compile(r"\b(tablet|tablets|ipad)\b", re.I)),
@@ -50,33 +61,34 @@ def expand_query_aliases(query: str) -> str:
     low = expanded.lower()
     if "window " in f"{low} " and "windows" not in low:
         expanded = f"{expanded} windows"
+    if re.search(r"\ball[ -]in[ -]one\b", low) and "aio" not in low:
+        expanded = f"{expanded} all-in-one aio"
     if MAC_LAPTOP_ALIAS_RE.search(low) and "macbook" not in low:
         expanded = f"{expanded} macbook"
     return expanded
 
 
 def extract_query_constraints(query: str) -> dict[str, Any]:
-    """Infer target category, explicit max_price, and budget preference from natural queries."""
+    """Extract comparable USD bounds and catalog identity constraints."""
     text = str(query or "")
-    inferred_category: str | None = None
-    for cat, pattern in CATEGORY_PATTERNS:
-        if pattern.search(text):
-            inferred_category = cat
-            break
+    category = next((cat for cat, pattern in CATEGORY_PATTERNS if pattern.search(text)), None)
+    brand = next((name for name, pattern in BRAND_PATTERNS if pattern.search(text)), None)
+    lower, upper = MIN_PRICE_RE.search(text), MAX_PRICE_RE.search(text)
+    interval = RANGE_RE.search(text)
 
-    max_price: float | None = None
-    price_match = MAX_PRICE_RE.search(text)
-    if price_match:
-        try:
-            max_price = float(price_match.group(1).replace(",", ""))
-        except ValueError:
-            max_price = None
+    def amount(value: str) -> float:
+        return float(value.replace(",", ""))
 
-    budget_oriented = bool(BUDGET_CUE_RE.search(text))
+    min_price = amount(lower[2]) if lower else None
+    max_price = amount(upper[2]) if upper else None
+    if interval:
+        min_price, max_price = amount(interval[1]), amount(interval[2])
     return {
-        "category": inferred_category,
-        "max_price": max_price,
-        "budget_oriented": budget_oriented,
+        "category": category, "brand": brand,
+        "max_price": max_price, "min_price": min_price,
+        "exclusive_max": bool(upper and upper[1].lower() in {"under", "below", "less than"}),
+        "exclusive_min": bool(lower and lower[1].lower() in {"over", "above", "more than"}),
+        "budget_oriented": bool(BUDGET_CUE_RE.search(text)),
     }
 
 
@@ -101,6 +113,13 @@ def _minmax_normalize(scores: np.ndarray) -> np.ndarray:
     return (scores - min_val) / (max_val - min_val)
 
 
+@lru_cache(maxsize=1)
+def cross_encoder():
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+    return TextCrossEncoder("Xenova/ms-marco-MiniLM-L-6-v2", threads=4)
+
+
 class ProductRetriever:
     """Unified product retriever supporting tfidf, bm25, dense, and hybrid ranking."""
 
@@ -112,6 +131,8 @@ class ProductRetriever:
         self._bundle = bundle
         self.indices_dir = indices_dir
         self._st_model = None
+        self._terms: set[str] = set()
+        self._canonical_codes: dict[str, str] = {}
 
     @classmethod
     def from_products(cls, products: list[dict[str, Any]]) -> "ProductRetriever":
@@ -128,13 +149,38 @@ class ProductRetriever:
             self._bundle = load_indices(self.indices_dir)
         return self._bundle
 
+    def _correct_query(self, text: str, bundle: dict[str, Any]) -> str:
+        if not self._terms:
+            self._terms = {t for t in bundle["tfidf_vectorizer"].vocabulary_ if " " not in t}
+            self._canonical_codes = {t.replace("-", ""): t for t in sorted(self._terms) if "-" in t and (
+                t == "usb-c" or (any(c.isdigit() for c in t) and any(c.isalpha() for c in t))
+            )}
+        return TOKEN_RE.sub(lambda m: self._correct_token(m[0].lower()), text)
+
+    def _correct_token(self, token: str) -> str:
+        if token in self._canonical_codes:
+            return self._canonical_codes[token]
+        if len(token) < 4 or token in self._terms:
+            return token
+        # Match phonetic spellings such as "ifone" to "iphone". Restrict short
+        # corrections to product families and brands to avoid incidental terms.
+        identity = [name.lower() for name, _ in BRAND_PATTERNS] + [
+            "iphone", "headphones", "laptop", "desktop", "charger", "earphones",
+        ]
+        for name in identity:
+            if token == name.replace("ph", "f"):
+                return name
+        choices = sorted(self._terms) if any(c.isdigit() for c in token) else identity
+        match = process.extractOne(token, choices, scorer=DamerauLevenshtein.distance, score_cutoff=1)
+        return match[0] if match else token
+
     def _tfidf_scores(self, query: str, bundle: dict[str, Any]) -> np.ndarray:
-        processed = preprocess_text(query, keep_intent_words=True)
+        processed = " ".join(lexical_query_tokens(query))
         q_vec = bundle["tfidf_vectorizer"].transform([processed])
         return cosine_similarity(q_vec, bundle["tfidf_matrix"]).ravel()
 
     def _bm25_scores(self, query: str, bundle: dict[str, Any]) -> np.ndarray:
-        tokens = preprocess_tokens(query, keep_intent_words=True)
+        tokens = lexical_query_tokens(query)
         if not tokens:
             return np.zeros(len(bundle["products"]), dtype=np.float64)
         return np.asarray(bundle["bm25"].get_scores(tokens), dtype=np.float64)
@@ -142,6 +188,11 @@ class ProductRetriever:
     def _dense_scores(self, query: str, bundle: dict[str, Any]) -> np.ndarray:
         backend = bundle.get("dense_backend", "svd")
         embeddings = bundle["dense_embeddings"]
+
+        if backend == "fastembed":
+            encoder = embedding_model(bundle["dense_model_name"])
+            vector = next(encoder.query_embed(query))
+            return embeddings @ normalize(vector.reshape(1, -1))[0]
 
         if backend == "sentence_transformers":
             if self._st_model is None:
@@ -156,7 +207,7 @@ class ProductRetriever:
             )
             return (embeddings @ q_emb.T).ravel().astype(np.float64)
 
-        processed = preprocess_text(query, keep_intent_words=True)
+        processed = " ".join(lexical_query_tokens(query))
         q_tfidf = bundle["tfidf_vectorizer"].transform([processed])
         if backend == "tfidf_dense" or bundle.get("dense_svd") is None:
             q_norm = normalize(q_tfidf.toarray(), norm="l2").astype(np.float32)
@@ -164,6 +215,21 @@ class ProductRetriever:
             q_dense = bundle["dense_svd"].transform(q_tfidf)
             q_norm = normalize(q_dense, norm="l2").astype(np.float32)
         return (embeddings @ q_norm.T).ravel().astype(np.float64)
+
+    @cached_property
+    def _title_terms(self) -> list[frozenset[str]]:
+        """Normalize title and manufacturer the same way as the query."""
+        return [
+            frozenset(lexical_query_tokens(f"{p['title']} {p['brand']}"))
+            for p in self._ensure_loaded()["products"]
+        ]
+
+    def _title_coverage(self, query: str) -> np.ndarray:
+        terms = set(lexical_query_tokens(query))
+        return np.fromiter(
+            (len(terms & title) / max(1, len(terms)) for title in self._title_terms),
+            dtype=float, count=len(self._title_terms),
+        )
 
     def _hybrid_scores(self, query: str, bundle: dict[str, Any]) -> np.ndarray:
         """Combine BM25, TF-IDF cosine, and dense scores via weighted fusion + RRF."""
@@ -183,18 +249,87 @@ class ProductRetriever:
         # Reciprocal Rank Fusion over top candidates for robust rank stability
         n = len(bm25_raw)
         rrf = np.zeros(n, dtype=np.float64)
-        bm25_order = np.argsort(-bm25_raw)
-        tfidf_order = np.argsort(-tfidf_raw)
-        dense_order = np.argsort(-dense_raw)
-        k = float(config.HYBRID_RRF_K)
         limit = min(n, 100)
-        for rank in range(limit):
-            rrf[bm25_order[rank]] += 1.0 / (k + rank + 1.0)
-            rrf[tfidf_order[rank]] += 1.0 / (k + rank + 1.0)
-            rrf[dense_order[rank]] += 0.5 / (k + rank + 1.0)
+        for raw, weight in ((bm25_raw, 1.0), (tfidf_raw, 1.0), (dense_raw, 0.5)):
+            # Equal evidence must get equal ranks, even for identical products at different prices.
+            ranks = rankdata(-raw, method="average")
+            selected = (ranks <= limit) & (raw > 0)
+            rrf[selected] += weight / (config.HYBRID_RRF_K + ranks[selected])
         rrf_norm = _minmax_normalize(rrf)
 
-        return 0.75 * linear_blend + 0.25 * rrf_norm
+        # Reward listings whose identity fields cover the full request. This
+        # distinguishes an exact model/spec from a mention in compatibility copy.
+        return 0.55 * linear_blend + 0.20 * rrf_norm + 0.25 * self._title_coverage(query)
+
+    @staticmethod
+    def _eligible_products(
+        products: list[dict[str, Any]], query: str, constraints: dict[str, Any],
+        category: str | None, min_price: float | None, max_price: float | None,
+        brand: str | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Keep category and price bounds strict; relax inferred brand or accessory subtype on empty results."""
+        explicit_category = category
+        category = (category or constraints["category"] or "").lower()
+        requested_brand = (brand or constraints["brand"] or "").casefold()
+        lower = max(v for v in (min_price, constraints["min_price"], -math.inf) if v is not None)
+        upper = min(v for v in (max_price, constraints["max_price"], math.inf) if v is not None)
+        prices = np.array([_clean_float(p.get("price")) for p in products], dtype=float)
+        eligible = np.ones(len(products), dtype=bool)
+        if lower != -math.inf:
+            eligible &= prices >= lower
+        if upper != math.inf:
+            eligible &= prices <= upper
+        if constraints["exclusive_min"]:
+            eligible &= prices > constraints["min_price"]
+        if constraints["exclusive_max"]:
+            eligible &= prices < constraints["max_price"]
+
+        accessory_query = constraints["category"] == "accessories"
+        categories = np.array([p.get("category", "other") for p in products])
+        category_mask = categories == category
+        if category == "accessories" and accessory_query and re.search(r"\bcables?\b", query, re.I) and explicit_category is None:
+            # Some sources file charging cables alongside wall chargers.
+            category_mask |= np.array([
+                p.get("category") == "charger" and "cable" in p["title"].lower()
+                for p in products
+            ])
+        if category:
+            eligible &= category_mask
+
+        if accessory_query and category == "accessories":
+            accessory_term = CATEGORY_PATTERNS[0][1].search(query)
+            if accessory_term:
+                subtype = accessory_term[0].lower().rstrip("s")
+                subtype_matches = np.array([subtype in p["title"].lower() for p in products])
+                if np.any(eligible & subtype_matches):
+                    eligible &= subtype_matches
+
+        component_brand = category in {"laptop", "pc"} and requested_brand in {"intel", "amd", "nvidia"}
+        if requested_brand and (brand or not component_brand):
+            matches = np.array([str(p.get("brand", "")).casefold() == requested_brand for p in products])
+            if not brand:
+                # An inferred brand can be present only in a title (compatibility or missing metadata).
+                if not np.any(eligible & matches) or accessory_query or category in {"charger", "power_bank"}:
+                    pattern = re.compile(r"\b" + re.escape(requested_brand) + r"\b", re.I)
+                    matches |= np.array([bool(pattern.search(p["title"])) for p in products])
+            if brand or np.any(eligible & matches):
+                eligible &= matches
+
+        return eligible, prices
+
+    @staticmethod
+    def _rerank_candidates(
+        query: str, products: list[dict[str, Any]], candidates: np.ndarray, scores: np.ndarray,
+    ) -> None:
+        """Rescore the first 20 eligible hits in their original score interval."""
+        if len(candidates) < 2:
+            return
+        shortlist = candidates[np.argsort(-scores[candidates], kind="stable")[:20]]
+        passages = [semantic_passage(products[i]) for i in shortlist]
+        logits = list(cross_encoder().rerank(query, passages))
+        first_stage = scores[shortlist]
+        blended = (_minmax_normalize(first_stage) + _minmax_normalize(np.array(logits))) / 2
+        scores[shortlist] = first_stage.min() + np.maximum(np.ptp(first_stage), 1e-8) * blended
 
     def retrieve(
         self,
@@ -203,6 +338,8 @@ class ProductRetriever:
         top_k: int = config.DEFAULT_TOP_K,
         category: str | None = None,
         max_price: float | None = None,
+        min_price: float | None = None,
+        brand: str | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve and rank top_k matching products for query."""
         method_low = method.lower().strip()
@@ -217,43 +354,45 @@ class ProductRetriever:
         products = bundle["products"]
         search_query = expand_query_aliases(query)
 
-        if method_low == "tfidf":
-            scores = self._tfidf_scores(search_query, bundle)
-        elif method_low == "bm25":
-            scores = self._bm25_scores(search_query, bundle)
-        elif method_low == "dense":
-            scores = self._dense_scores(search_query, bundle)
-        else:
-            scores = self._hybrid_scores(search_query, bundle)
-            # Soft category boost when the query explicitly names a device type
-            # (prevents accessories like phone cases from outranking actual phones in hybrid search)
-            if category is None:
-                inferred_cat = extract_query_constraints(query)["category"]
-                if inferred_cat is not None:
-                    cat_bonus = np.array(
-                        [0.12 if p.get("category") == inferred_cat else 0.0 for p in products],
-                        dtype=np.float64,
-                    )
-                    scores = scores + cat_bonus
+        constraints = extract_query_constraints(query)
+        corrected = self._correct_query(search_query, bundle)
+        inferred = extract_query_constraints(corrected)
+        for field in ("category", "brand"):
+            constraints[field] = constraints[field] or inferred[field]
+        # Price expressions are filters, not product attributes to match in titles.
+        ranking_query = corrected
+        for pattern in (RANGE_RE, MAX_PRICE_RE, MIN_PRICE_RE):
+            ranking_query = pattern.sub(" ", ranking_query)
+        scorer = {
+            "tfidf": self._tfidf_scores, "bm25": self._bm25_scores,
+            "dense": self._dense_scores, "hybrid": self._hybrid_scores,
+        }[method_low]
+        scores = scorer(ranking_query, bundle)
+        eligible, prices = self._eligible_products(products, query, constraints, category, min_price, max_price, brand)
+        if not (category or constraints["category"]):
+            accessories = np.array([p["category"] == "accessories" for p in products])
+            scores = scores - accessories * (0.2 * np.ptp(scores))
 
-        ranked_indices = np.argsort(-scores)
+        if constraints["budget_oriented"]:
+            priced = eligible & np.isfinite(prices)
+            if np.any(priced):
+                scores = _minmax_normalize(scores)
+                scores[priced] += 0.25 * (1 - _minmax_normalize(prices[priced]))
+
+        candidates = np.flatnonzero(eligible)
+        if method_low == "hybrid" and bundle["dense_backend"] == "fastembed" and os.getenv("IR_RERANK", "1") == "1":
+            self._rerank_candidates(ranking_query, products, candidates, scores)
+        ranked_indices = candidates[np.argsort(-scores[candidates], kind="stable")][:top_k]
         results: list[dict[str, Any]] = []
         for idx in ranked_indices:
             product = products[int(idx)]
-            if category and product.get("category") != category.lower():
-                continue
             price = _clean_float(product.get("price"))
-            if max_price is not None:
-                if price is None or price > float(max_price):
-                    continue
             item = dict(product)
             item["price"] = price
             item["rating"] = _clean_float(product.get("rating"))
             item["score"] = round(float(scores[int(idx)]), 4)
             item["retrieval_method"] = method_low
             results.append(item)
-            if len(results) >= top_k:
-                break
         return results
 
 

@@ -12,7 +12,7 @@ import pandas as pd
 
 from catalogsearch import config
 from catalogsearch.data_collection.load_products import load_raw_products
-from catalogsearch.preprocessing.text_pipeline import preprocess_text
+from catalogsearch.preprocessing.text_pipeline import search_tokens
 
 PRICE_RE = re.compile(r"([\d,]+(?:\.\d+)?)")
 KNOWN_BRANDS: tuple[str, ...] = (
@@ -22,11 +22,35 @@ KNOWN_BRANDS: tuple[str, ...] = (
     "Baseus", "Remax", "Belkin", "Canon", "Epson", "Brother", "Intel", "AMD",
     "NVIDIA", "Corsair", "Kingston", "SanDisk", "Western Digital", "Seagate",
     "Gigabyte", "TP-Link", "JVC", "Panasonic", "Philips", "Nikon",
+    "Motorola", "Oppo", "Vivo", "Honor", "Toshiba", "Nokia", "TCL", "Realme",
 )
 BRAND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (brand, re.compile(rf"\b{re.escape(brand)}\b", re.IGNORECASE))
     for brand in KNOWN_BRANDS
 ]
+
+
+OUTLIER_TITLE = re.compile(
+    r"\b(?:ev|electric vehicle)\s+(?:fast\s+)?charg(?:er|ing station)s?\b"
+    r"|(?=.*\bcisco\b)(?=.*\bvpn\b)(?=.*\brouter\b)", re.I,
+)
+ACCESSORY_TITLE = re.compile(r"\b(?:cases?|covers?|sleeves?|screen protectors?|lens protectors?)\b", re.I)
+
+
+def catalog_category(category: str, title: str) -> str:
+    # A phone sold with a case is still a phone. Examine the primary item first.
+    primary_title = re.split(
+        r"\b(?:with|includes?|bundle|plus|free)\b|\s\+\s|\s[-|]\s|\(",
+        title, maxsplit=1, flags=re.I,
+    )[0]
+    # Wireless buds are often sold with a charging case. An accessory-only
+    # listing typically identifies itself as a replacement, cover, or case for a device.
+    if category == "headphones" and re.search(r"\bcharging case\b", primary_title, re.I):
+        if not re.search(r"\breplacement\b|\bcase (?:for|cover)\b", primary_title, re.I):
+            return category
+    if category in {"apple", "phone", "smartphone", "tablet", "laptop", "headphones"} and ACCESSORY_TITLE.search(primary_title):
+        return "accessories"
+    return category
 
 
 def parse_price(value: Any) -> float | None:
@@ -61,6 +85,8 @@ def _infer_brand(brand: Any, title: str) -> str:
 def normalize_category(raw_category: Any, title: str = "") -> str:
     """Map raw scraped categories (29 values) onto clean canonical categories."""
     raw = str(raw_category or "").strip().lower()
+    if raw in {"accessories", "pc"}:
+        return raw
     title_low = (title or "").lower()
 
     # Special case: raw 'apple' or 'gaming' often contains specific device types in title
@@ -126,13 +152,13 @@ def build_search_text(record: dict[str, Any]) -> str:
     specs_text = " ".join(f"{k} {v}" for k, v in specs.items()) if isinstance(specs, dict) else ""
     features_text = " ".join(str(f) for f in features) if isinstance(features, list) else ""
 
-    # Repeat title once to give product titles slightly higher term weight in lexical models
+    # Give identity fields more lexical weight than incidental description matches.
     combined = " ".join(
         part
-        for part in (title, title, brand, category, raw_category, features_text, specs_text, description)
+        for part in (title, title, title, brand, brand, category, category, raw_category, features_text, specs_text, description)
         if part
     )
-    return preprocess_text(combined, keep_intent_words=True)
+    return " ".join(search_tokens(combined))
 
 
 def clean_product_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -163,6 +189,7 @@ def clean_product_record(record: dict[str, Any]) -> dict[str, Any]:
         "category": category,
         "raw_category": raw_category,
         "in_target_category": category in config.TARGET_CATEGORIES,
+        "catalog_outlier": bool(OUTLIER_TITLE.search(title)),
         "price": price,
         "specs": specs,
         "features": features,
@@ -204,7 +231,12 @@ def run_cleaning_pipeline(
 ) -> pd.DataFrame:
     """Read raw products.jsonl, clean records, and save processed JSONL + CSV."""
     config.ensure_directories()
-    raw_records = load_raw_products(input_path)
+    if input_path == config.RAW_PRODUCTS_PATH and not input_path.exists() and config.RAW_PRODUCTS_CSV_PATH.exists():
+        input_path = config.RAW_PRODUCTS_CSV_PATH
+    if input_path.suffix.lower() == ".csv":
+        raw_records = pd.read_csv(input_path, keep_default_na=False).to_dict(orient="records")
+    else:
+        raw_records = load_raw_products(input_path)
     df = clean_products_dataframe(raw_records, filter_target_categories=filter_target_categories)
 
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +258,7 @@ def load_clean_products(
 ) -> list[dict[str, Any]]:
     """Load cleaned product records (running the cleaner automatically if needed)."""
     if not path.exists():
-        if auto_clean and config.RAW_PRODUCTS_PATH.exists():
+        if auto_clean and (config.RAW_PRODUCTS_PATH.exists() or config.RAW_PRODUCTS_CSV_PATH.exists()):
             run_cleaning_pipeline(output_jsonl=path)
         else:
             raise FileNotFoundError(f"Cleaned products file not found: {path}")

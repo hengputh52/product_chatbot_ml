@@ -96,11 +96,12 @@ This document outlines the `v0.2.0` improvement roadmap for **CatalogSearch** an
    - Add character n-gram TF-IDF or `rapidfuzz` fuzzy fallback so misspelled queries (e.g. `"ifone 15 pro"`, `"soni wh1000xm5"`) return relevant electronics instead of random zero-overlap products.
 
 **Definition of Done**:
-- [ ] `"iphone 15 pro max"` returns actual iPhones in top 3 (0 phone cases).
-- [ ] `"best laptop under $1000"` and `"laptop under 500"` strictly respect price and category constraints.
-- [ ] `'wh-1000xm5'` and `'usb-c'` exist in the TF-IDF index vocabulary.
-- [ ] Dense `nDCG@10` improves from **0.2465 → ≥0.55** and Hybrid `nDCG@10` improves from **0.5823 → ≥0.75**.
-- [ ] Typo queries (`"soni wh1000xm5"`, `"ifone 15 pro"`) return relevant top-3 matches.
+- [x] `"iphone 15 pro max"` returns actual iPhones in top 3 (0 phone cases).
+- [x] `"best laptop under $1000"` and `"laptop under 500"` strictly respect price and category constraints.
+- [x] `'wh-1000xm5'` and `'usb-c'` exist in the TF-IDF index vocabulary.
+- [x] Dense `nDCG@10` improves from **0.2465 → ≥0.55** and Hybrid `nDCG@10` improves from **0.5823 → ≥0.75**.
+- [x] Typo queries (`"soni wh1000xm5"`, `"ifone 15 pro"`) return relevant top-3 matches.
+Verified on the 40 judged queries in `data/labeled/relevance_judgments.csv`. Dense nDCG@10 was **0.5605** and hybrid nDCG@10 was **0.7550** with top-20 reranking enabled. All 4,207 catalog IDs remain available for evaluation. Search indexes 4,177 products after excluding 30 flagged outliers. The [catalog analysis notebook](../notebooks/02_data_analysis.ipynb) contains the acceptance queries and results.
 
 ---
 

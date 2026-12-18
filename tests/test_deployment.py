@@ -38,6 +38,10 @@ from catalogsearch.training.train_classifier import build_classifier_pipeline
 
 def _sample_retriever() -> ProductRetriever:
     products = [
+        clean_product_record({
+            "product_id": "p_earbuds", "title": "JBL Wireless Earbuds",
+            "brand": "JBL", "category": "earbuds", "price": 29.99,
+        }),
         clean_product_record(
             {
                 "product_id": "p_sony",
@@ -103,7 +107,8 @@ def test_retrieval_methods_return_expected_top_hit():
     retriever = _sample_retriever()
     for method in ("tfidf", "bm25", "dense", "hybrid"):
         hits = retriever.retrieve("sony wh-1000xm5 headphones", method=method, top_k=3)
-        assert len(hits) == 3
+        # The fixture contains one Sony headphone; category and brand constrain the list.
+        assert len(hits) == 1
         assert hits[0]["product_id"] == "p_sony"
         assert hits[0]["retrieval_method"] == method
 
