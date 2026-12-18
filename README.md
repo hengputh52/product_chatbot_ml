@@ -1,14 +1,3 @@
----
-title: Electronic Products Search
-emoji: 🐠
-colorFrom: gray
-colorTo: red
-sdk: docker
-app_port: 8000
-pinned: false
-short_description: Electronic Products AI Assistant
----
-
 # CatalogSearch
 
 An ML-routed e-commerce search and shopping assistant for electronic devices (**phones, laptops, PCs, headphones, chargers, power banks**).
