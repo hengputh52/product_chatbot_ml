@@ -43,13 +43,31 @@ EVALUATION_REPORT_PATH: Path = PROCESSED_DATA_DIR / "evaluation_report.json"
 # ---------------------------------------------------------------------------
 # Environment / external services (never hardcode secrets)
 # ---------------------------------------------------------------------------
-DATABASE_URL: str = os.getenv("DATABASE_URL", "")
-LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "ollama").lower()
-OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
-OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2")
+def _clean_env(name: str, default: str = "") -> str:
+    """Read an environment variable and strip whitespace and accidental surrounding quotes."""
+    raw = os.getenv(name, default).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    return raw
+
+
+DATABASE_URL: str = _clean_env("DATABASE_URL", "")
+LLM_PROVIDER: str = (_clean_env("LLM_PROVIDER", "ollama") or "ollama").lower()
+OPENAI_API_KEY: str = _clean_env("OPENAI_API_KEY", "")
+OPENAI_BASE_URL: str = _clean_env("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+if OPENAI_BASE_URL.lower().endswith("/chat/completions"):
+    OPENAI_BASE_URL = OPENAI_BASE_URL[: -len("/chat/completions")].rstrip("/")
+_DEFAULT_OPENAI_MODEL: str = (
+    "openai/gpt-oss-20b" if "api.groq.com" in OPENAI_BASE_URL.lower() else "gpt-4o-mini"
+)
+OPENAI_MODEL: str = _clean_env("OPENAI_MODEL", "") or _DEFAULT_OPENAI_MODEL
+OPENAI_FALLBACK_MODELS: tuple[str, ...] = tuple(
+    item
+    for raw_item in os.getenv("OPENAI_FALLBACK_MODELS", "").split(",")
+    if (item := raw_item.strip().strip("'\""))
+)
+OLLAMA_HOST: str = _clean_env("OLLAMA_HOST", "http://localhost:11434")
+OLLAMA_MODEL: str = _clean_env("OLLAMA_MODEL", "llama3.2")
 LLM_TIMEOUT_SECONDS: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "15.0"))
 
 # Backend API, CORS, security, JWT auth & rate-limit settings
