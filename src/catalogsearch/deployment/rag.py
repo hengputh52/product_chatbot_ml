@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+from collections import Counter
 from collections.abc import AsyncIterator
 import json
 import logging
@@ -12,6 +13,7 @@ import re
 from typing import Any
 
 import httpx
+from rapidfuzz.distance import DamerauLevenshtein
 
 from catalogsearch import config
 from catalogsearch.deployment.retrieval import (
@@ -37,6 +39,18 @@ SYSTEM_PROMPT = (
     "Answer the user's question clearly and concisely using ONLY the retrieved catalog "
     "products provided in the context. Cite relevant product titles and prices when "
     "making recommendations, and quote prices exactly as listed. "
+    "For casual greetings, thanks, compliments, or any non-shopping conversation (e.g., "
+    "'hi', 'thanks', 'i love you', 'i miss you', 'i need you'), respond briefly and warmly "
+    "without recommending or listing any products. "
+    "If the user's message is incomplete or too short to know what they want (e.g., 'show me', "
+    "'find', 'i want', or a partial word), politely ask them to type a more complete word or "
+    "sentence specifying the product, category, brand, or budget they need, and do not list "
+    "or repeat any products. "
+    "Only recommend products from the context that genuinely match what the user asked for. "
+    "Never recommend unrelated device categories or accessories (for example, do not recommend "
+    "TV headphones when asked for a TV, or laptops when asked for a TV). Recommend only as "
+    "many products as are truly relevant—fewer than 5 is completely fine, and recommend none "
+    "if nothing in the context fits. "
     "Use the Specs and Features lines to answer technical questions. If a spec or feature "
     "is marked 'not listed in catalog' or is absent, say it is not listed in the catalog; "
     "never guess it, and never invent specifications or products not in the context. "
@@ -600,9 +614,14 @@ class GroundedFallbackClient(BaseLLMClient):
 
         lines = [line.strip() for line in context.splitlines() if line.strip().startswith("[")]
         if not lines:
+            turn_kind = classify_chat_turn(query, history)
+            if turn_kind == "incomplete":
+                return _incomplete_fallback_reply()
+            if turn_kind == "non_product":
+                return _conversational_fallback_reply(query)
             return (
                 f"I could not find matching products in the catalog to answer '{query}'. "
-                "Try broadening your query or specifying a category (phone, laptop, PC, headphones, charger, power bank)."
+                "Try broadening your query or specifying a category (phone, laptop, PC, TV, headphones, charger, power bank)."
             )
         bullets = "\n".join(f"- {line}" for line in lines[:3])
         return (
@@ -635,9 +654,45 @@ _PLATFORM_WORDS = frozenset(
     {"windows", "android", "ios", "macos", "os", "chrome", "play", "store", "assistant", "pay", "music", "office"}
 )
 _UNIT_TOKEN_RE = re.compile(
-    r"^\d+(?:gb|tb|mb|kb|w|kw|wh|mah|hz|khz|mhz|ghz|mm|cm|m|v|a|ah|mp|nm|k|g|h|hr|hrs|ms|x|px|p|in|inch|"
-    r"st|nd|rd|th|e)?$"
+    r"^\d+(?:gb|tb|mb|kb|w|kw|wh|mah|hz|khz|mhz|ghz|mm|cm|m|ft|lb|lbs|oz|db|nits?|fps|rpm|ppi|"
+    r"v|a|ah|mp|nm|k|g|h|hr|hrs|ms|x|px|p|in|inch|inches|st|nd|rd|th|e)?$"
 )
+_RESOLUTION_TOKEN_RE = re.compile(r"^\d+x\d+$")
+_GENERIC_TECH_ALNUM_TOKENS: frozenset[str] = frozenset(
+    {
+        "2in1", "3in1", "4in1", "5in1", "6in1", "7in1", "8in1", "11in1",
+        "ddr3", "ddr4", "ddr5", "lpddr4", "lpddr4x", "lpddr5", "lpddr5x",
+        "pcie3", "pcie4", "pcie5", "usb2", "usb3", "usb4",
+        "hdmi1", "hdmi2", "wifi5", "wifi6", "wifi6e", "wifi7",
+        "bt5", "win10", "win11", "gen1", "gen2", "gen3", "gen4", "gen5",
+        "hdr10", "ipx4", "ipx5", "ipx7", "ipx8", "ip65", "ip67", "ip68",
+        "cat5", "cat6", "cat7", "cat8",
+    }
+)
+_GENERIC_TITLE_WORDS: frozenset[str] = frozenset(
+    {
+        "laptop", "laptops", "notebook", "notebooks", "computer", "computers", "pc", "pcs", "desktop", "desktops",
+        "phone", "phones", "smartphone", "smartphones", "mobile", "cellphone",
+        "tv", "tvs", "television", "televisions", "hdtv", "hdtvs", "display", "screen", "monitor", "monitors",
+        "headphone", "headphones", "earbud", "earbuds", "earphone", "earphones", "headset", "headsets",
+        "charger", "chargers", "adapter", "adapters", "cable", "cables", "power", "bank", "powerbank",
+        "tablet", "tablets", "smartwatch", "watch", "printer", "printers", "speaker", "speakers",
+        "case", "cover", "stand", "mount", "keyboard", "mouse", "accessory", "accessories",
+        "wireless", "bluetooth", "wired", "smart", "android", "google", "led", "oled", "qled", "lcd",
+        "hd", "uhd", "fhd", "4k", "8k", "2k", "full", "ready", "flat", "curved", "slim", "thin",
+        "portable", "fast", "quick", "super", "compact", "lightweight", "heavy", "high", "low",
+        "budget", "cheap", "best", "top", "new", "newest", "latest", "renewed", "refurbished", "unlocked",
+        "series", "class", "model", "edition", "version", "inch", "inches", "cm", "mm", "diag",
+        "black", "white", "silver", "grey", "gray", "blue", "red", "green", "gold", "pink", "purple",
+        "dark", "light", "space", "midnight", "starlight", "titanium", "graphite", "phantom", "ceramic",
+        "built", "builtin", "compatible", "support", "dual", "triple", "channel", "mode", "audio", "video",
+        "gaming", "business", "student", "home", "office", "core",
+        "chromecast", "airplay", "smartcast", "mirroring", "casting", "alexa", "assistant", "dolby",
+        "vision", "atmos", "hdr", "hdmi", "usb", "wifi", "remote", "voice", "streaming", "channels",
+        "bundle", "ties", "microfiber", "free", "frameless", "bezelless", "bezel",
+    }
+)
+_PRIMARY_TITLE_SPLIT_RE = re.compile(r"\b(?:with|includes?|bundle|compatible|for|plus|free)\b|\s\+\s", re.IGNORECASE)
 _UNIT_WORDS = frozenset({"gb", "tb", "mb", "w", "wh", "mah", "hz", "ghz", "mhz", "mm", "cm", "inch", "mp", "v"})
 _LEADING_NUMBER_RE = re.compile(r"\d+")
 _PRICE_PREFIX_RE = re.compile(r"(?:\$|\busd\s*)\s?(\d[\d,]*(?:\.\d+)?)", re.IGNORECASE)
@@ -654,9 +709,14 @@ def _squash(token: str) -> str:
 
 
 def _is_model_token(token: str) -> bool:
-    """Strong model-number shape: letters+digits (e.g. wh-1000xm5, e6510), not a unit like 16gb."""
+    """Strong model-number shape: letters+digits (e.g. wh-1000xm5, e6510), not a unit or generic spec."""
     squashed = _squash(token)
-    if len(squashed) < 4 or _UNIT_TOKEN_RE.match(squashed):
+    if (
+        len(squashed) < 4
+        or _UNIT_TOKEN_RE.match(squashed)
+        or _RESOLUTION_TOKEN_RE.match(squashed)
+        or squashed in _GENERIC_TECH_ALNUM_TOKENS
+    ):
         return False
     return any(c.isdigit() for c in squashed) and any(c.isalpha() for c in squashed)
 
@@ -672,8 +732,13 @@ def _expand_tokens(text: str) -> set[str]:
         lead = _LEADING_NUMBER_RE.match(tok)
         if lead:  # '120hz' -> '120', '3103fdw' -> '3103'
             out.add(lead.group(0))
-        if tok.isdigit() and idx + 1 < len(tokens) and tokens[idx + 1] in _UNIT_WORDS:
-            out.add(tok + tokens[idx + 1])
+        if tok.isdigit() and idx + 1 < len(tokens):
+            nxt = tokens[idx + 1]
+            if nxt in _UNIT_WORDS:
+                out.add(tok + nxt)
+            elif nxt == "inches":
+                out.add(tok + "inch")
+                out.add(tok + "inches")
     return out
 
 
@@ -691,17 +756,38 @@ def _price_matches(price: float, candidates: list[float]) -> bool:
     return any(abs(price - c) <= max(PRICE_TOLERANCE_ABS, PRICE_TOLERANCE_REL * c) for c in candidates)
 
 
+def _is_year_token(token: str) -> bool:
+    return token.isdigit() and len(token) == 4 and token.startswith(("19", "20"))
+
+
 class _ProductView:
-    """Pre-tokenized view of a retrieved product used by grounding checks."""
+    """Pre-tokenized view of a retrieved product used by grounding and alignment checks."""
 
     def __init__(self, product: dict[str, Any], index: int) -> None:
         self.index = index
+        self.product = product
         self.product_id = str(product.get("product_id") or "")
         self.brand = str(product.get("brand") or "").strip().lower()
         self.price = _valid_number(product.get("price"))
         title = str(product.get("title") or "")
         self.title_tokens = preprocess_tokens(title, keep_intent_words=False)
+        self.squashed_title_tokens = [_squash(t) for t in self.title_tokens]
+        self.title_token_set = set(self.squashed_title_tokens)
         self.title_joined = " ".join(self.title_tokens)
+        self.model_tokens = {t for t in self.squashed_title_tokens if _is_model_token(t)}
+        self.anchor_brand = (
+            self.brand
+            if self.brand not in {"", "unknown", "other"}
+            else next((t for t in self.squashed_title_tokens if not _is_year_token(t)), "")
+        )
+        primary_title = _PRIMARY_TITLE_SPLIT_RE.split(title, maxsplit=1)[0]
+        primary_tokens = {_squash(t) for t in preprocess_tokens(primary_title, keep_intent_words=False)}
+        self.brand_aliases = ({self.anchor_brand} if self.anchor_brand else set()) | (primary_tokens & KNOWN_BRANDS)
+        self.specific_title_tokens = {
+            t
+            for t in self.squashed_title_tokens
+            if t != self.anchor_brand and t not in _GENERIC_TITLE_WORDS and not _is_year_token(t)
+        }
         self.identity_tokens = _expand_tokens(f"{title} {self.brand} {self.product_id}")
         specs = product.get("specs")
         spec_text = " ".join(f"{k} {v}" for k, v in specs.items()) if isinstance(specs, dict) else ""
@@ -712,18 +798,141 @@ class _ProductView:
         # Dollar amounts quoted in the product's own text (e.g. "OFF-$10", "Old price: $349") are known facts
         self.known_prices = ([self.price] if self.price is not None else []) + _extract_prices(f"{title} {body}")
 
-    def is_cited(self, text: str, text_tokens: set[str], joined_tokens: str) -> bool:
-        """True when text references this product by id, full title, model code, or its leading words."""
+    def is_cited(
+        self,
+        text: str,
+        text_tokens: set[str],
+        joined_tokens: str,
+        *,
+        unique_models: set[str] | None = None,
+    ) -> bool:
+        """True when text unambiguously references this product by id, title, model code, or distinctive head."""
         if self.product_id and self.product_id.lower() in text.lower():
             return True
         if not self.title_tokens:
             return False
-        if f" {self.title_joined} " in joined_tokens:
+        if len(self.title_tokens) >= 2 and f" {self.title_joined} " in joined_tokens:
             return True
-        if any(_is_model_token(t) and _squash(t) in text_tokens for t in self.title_tokens):
+        model_pool = self.model_tokens & unique_models if unique_models is not None else self.model_tokens
+        if any(t in text_tokens for t in model_pool):
             return True
-        head = [_squash(t) for t in self.title_tokens[:2]]
-        return len(head) == 2 and all(t in text_tokens for t in head)
+        # Leading distinctive tokens (excluding generic brand+category pairs like "apple laptop")
+        if self.anchor_brand and self.anchor_brand in text_tokens:
+            if any(t in text_tokens for t in self.specific_title_tokens):
+                head = [t for t in self.squashed_title_tokens[:3] if not _is_year_token(t)]
+                if len(head) >= 2 and sum(1 for t in head if t in text_tokens) >= 2:
+                    return True
+        return False
+
+
+def _match_views_in_segment(
+    segment: str,
+    views: list[_ProductView],
+    unique_models: set[str],
+    *,
+    allow_price_match: bool = True,
+) -> list[_ProductView]:
+    """Match specific products mentioned in a single line/row/sentence, disambiguating siblings."""
+    if not segment.strip() or not views:
+        return []
+    seg_tokens_list = preprocess_tokens(segment, keep_intent_words=False)
+    seg_tokens = {_squash(t) for t in seg_tokens_list} | {_squash(t) for t in tokenize(normalize_text(segment))}
+    seg_joined = f" {' '.join(seg_tokens_list)} "
+    seg_prices = _extract_prices(segment) if allow_price_match else []
+
+    explicit: list[_ProductView] = []
+    explicit_ids: set[str] = set()
+    for view in views:
+        if (
+            (view.product_id and view.product_id.lower() in segment.lower())
+            or (len(view.title_tokens) >= 2 and f" {view.title_joined} " in seg_joined)
+            or any(t in seg_tokens for t in (view.model_tokens & unique_models))
+        ):
+            explicit.append(view)
+            explicit_ids.add(view.product_id)
+
+    # Candidate soft matches (brand + specific title tokens or brand + exact price)
+    candidates: list[dict[str, Any]] = []
+    for view in views:
+        if view.product_id in explicit_ids:
+            continue
+        brand_hit = bool(view.brand_aliases & seg_tokens)
+        title_hits = seg_tokens & view.title_token_set
+        specific_hits = seg_tokens & view.specific_title_tokens
+        price_hit = bool(
+            allow_price_match
+            and seg_prices
+            and view.price is not None
+            and _price_matches(view.price, seg_prices)
+        )
+        # Require either price+title overlap OR brand/product-line+distinctive title token(s)
+        if price_hit and ((brand_hit and len(title_hits) >= 2) or len(title_hits) >= 3):
+            matched = True
+        elif brand_hit and specific_hits and len(title_hits) >= 2:
+            matched = True
+        else:
+            matched = False
+
+        if matched:
+            candidates.append(
+                {
+                    "view": view,
+                    "price_hit": price_hit,
+                    "specific_hits": specific_hits,
+                    "title_hits": title_hits,
+                }
+            )
+
+    # Disambiguate siblings (e.g. multiple MacBooks or multiple VW TVs): drop a candidate
+    # if another matched view on this segment strictly dominates it with no unique evidence.
+    all_matched_info = [
+        {
+            "view": v,
+            "price_hit": bool(allow_price_match and seg_prices and v.price is not None and _price_matches(v.price, seg_prices)),
+            "specific_hits": seg_tokens & v.specific_title_tokens,
+            "title_hits": seg_tokens & v.title_token_set,
+            "explicit": True,
+        }
+        for v in explicit
+    ] + [{**c, "explicit": False} for c in candidates]
+
+    kept: list[_ProductView] = list(explicit)
+    for cand in candidates:
+        c_view = cand["view"]
+        c_spec = cand["specific_hits"]
+        c_title = cand["title_hits"]
+        c_price = cand["price_hit"]
+        dominated = False
+        for other in all_matched_info:
+            o_view = other["view"]
+            if o_view.product_id == c_view.product_id:
+                continue
+            # Only compare candidates that overlap on identity (same brand or shared tokens)
+            same_family = (
+                (c_view.anchor_brand and c_view.anchor_brand == o_view.anchor_brand)
+                or bool(c_title & other["title_hits"])
+            )
+            if not same_family:
+                continue
+            unique_to_cand = c_spec - other["specific_hits"]
+            # If the other product has an explicit/price match and cand has neither price match nor unique specific tokens
+            if (other["explicit"] or other["price_hit"]) and not c_price and not unique_to_cand:
+                dominated = True
+                break
+            # If the other product covers strictly more specific/title tokens and cand adds no unique specific token or price
+            if (
+                not c_price
+                and not unique_to_cand
+                and (
+                    len(other["specific_hits"]) > len(c_spec)
+                    or (len(other["specific_hits"]) == len(c_spec) and len(other["title_hits"]) > len(c_title))
+                )
+            ):
+                dominated = True
+                break
+        if not dominated:
+            kept.append(c_view)
+    return kept
 
 
 def _brand_mentions(text: str, brands: frozenset[str]) -> list[tuple[str, list[str]]]:
@@ -829,24 +1038,28 @@ def analyze_grounding(
             unsupported.append(mention)
     unsupported.extend(m.upper() if "-" in m else m for m in flagged_models if m not in unsupported)
 
-    # Cited products (whole answer) and price verification (per sentence)
-    answer_tokens = preprocess_tokens(answer, keep_intent_words=False)
-    answer_token_set = {_squash(t) for t in answer_tokens} | {_squash(t) for t in tokenize(normalize_text(answer))}
-    joined = f" {' '.join(answer_tokens)} "
-    for view in views:
-        if view.is_cited(answer, answer_token_set, joined):
-            cited[view.product_id] = None
+    # Cited products (per segment with sibling disambiguation) and price verification (per sentence)
+    model_counts = Counter(t for v in views for t in v.model_tokens)
+    unique_models = {t for t, count in model_counts.items() if count == 1}
+
+    segments = [seg for seg in _SENTENCE_SPLIT_RE.split(answer) if seg.strip()]
+    for seg in segments:
+        for matched_view in _match_views_in_segment(seg, views, unique_models, allow_price_match=True):
+            cited[matched_view.product_id] = None
 
     all_prices = [p for v in views for p in v.known_prices] + _extract_prices(query)
     bad_prices: list[float] = []
-    for sentence in _SENTENCE_SPLIT_RE.split(answer):
+    for sentence in segments:
         prices = _extract_prices(sentence)
         if not prices:
             continue
-        s_tokens = preprocess_tokens(sentence, keep_intent_words=False)
-        s_token_set = {_squash(t) for t in s_tokens} | {_squash(t) for t in tokenize(normalize_text(sentence))}
-        s_joined = f" {' '.join(s_tokens)} "
-        local = [p for v in views if v.is_cited(sentence, s_token_set, s_joined) for p in v.known_prices]
+        # Match products referenced in this sentence without using prices so fabricated prices get caught
+        seg_cited = _match_views_in_segment(sentence, views, unique_models, allow_price_match=False)
+        for ref in _INDEX_REF_RE.findall(sentence):
+            number = int(ref)
+            if 1 <= number <= len(views) and views[number - 1] not in seg_cited:
+                seg_cited.append(views[number - 1])
+        local = [p for v in seg_cited for p in v.known_prices]
         allowed = local + _extract_prices(query) if local else all_prices
         bad_prices.extend(p for p in prices if not _price_matches(p, allowed) and p not in bad_prices)
 
@@ -905,14 +1118,318 @@ _LEADING_FILLER_RE = re.compile(
 )
 _CHEAPER_RE = re.compile(r"\bcheaper\b", re.IGNORECASE)
 MAX_FOLLOW_UP_WORDS = 3
+RAG_MIN_RELATIVE_SCORE = 0.50
+
+_SPEC_QUANTITY_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:gb|tb|mb|w|watts?|wh|mah|hz|khz|mhz|ghz|mp|inch(?:es)?|in|cm|mm|k|p|fps|nits?)\b",
+    re.IGNORECASE,
+)
+
+# Positive electronics / shopping domain vocabulary (allowlist approach so arbitrary non-product
+# chat like "i miss you", "i need you", "how's the weather" never triggers product retrieval).
+_TECH_DOMAIN_RE = re.compile(
+    r"\b(?:"
+    r"ram|ssd|hdd|nvme|cpu|gpu|rtx|gtx|oled|qled|amoled|led|lcd|ips|mini[\s-]?led|micro[\s-]?led|"
+    r"hdr\d*|4k|8k|2k|uhd|fhd|qhd|wqhd|1080p|720p|1440p|2160p|hz|mah|watt|watts|gan|pd|qc|"
+    r"usb|usb[\s-]?c|type[\s-]?c|hdmi|displayport|vga|dvi|thunderbolt|ethernet|rj45|aux|jack|"
+    r"bluetooth|wifi|wi[\s-]?fi|5g|4g|lte|nfc|gps|sim|esim|anc|enc|tws|ldac|aac|aptx|codec|"
+    r"noise[\s-]?cancel(?:l?ing|lation)?|passive\s+isolation|soundbar|subwoofer|bass|dolby|atmos|"
+    r"wireless|wired|waterproof|dustproof|ipx\d|ip\d\d|battery|batteries|charging|fast\s+charge|"
+    r"magsafe|qi|solar|camera|cameras|megapixel|mp|lens|zoom|selfie|screen|screens|display|displays|"
+    r"touchscreen|refresh\s+rate|resolution|brightness|nits|storage|memory|processor|processors|chip|chipset|"
+    r"ryzen|celeron|pentium|snapdragon|exynos|dimensity|helio|bionic|graphics|audio|mic|microphone|"
+    r"webcam|rgb|backlit|mechanical|ergonomic|optical|dpi|laser|inkjet|toner|router|modem|mesh|"
+    r"hub|dock|docking|dongle|adapter|adapters|splitter|projector|console|handheld|e[\s-]?reader|"
+    r"kindle|cast|casting|chromecast|airplay|smartcast|miracast|mirror|mirroring|android|ios|macos|"
+    r"windows|linux|chromeos|roku|fire\s*tv|google\s*tv|alexa|siri|bixby|foldable|flip|2[\s-]?in[\s-]?1|"
+    r"all[\s-]?in[\s-]?one|aio|tower|prebuilt|over[\s-]?ear|in[\s-]?ear|on[\s-]?ear|open[\s-]?ear|"
+    r"bone\s+conduction|neckband|earhook|ear\s+hook|ear\s+tips?|smart\s+ring|fitness\s+tracker|"
+    r"smart\s+home|smart\s+watch|smart\s+speaker|smart\s+tv|"
+    r"specs?|specification|specifications|benchmark|fps|overclock|thermal|cooling|heatsink|psu|"
+    r"motherboard|vram|ddr\d|pcie|sata|sd\s+card|microsd|flash\s+drive|thumb\s+drive|pendrive|"
+    r"external\s+drive|hard\s+drive|hard\s+disk|power\s+supply|surge\s+protector|tripod|"
+    r"gaming|coding|programming|video\s+editing|photo\s+editing|graphic\s+design|streaming|"
+    r"electronics|device|devices|gadget|gadgets|hardware|catalog|inventory|warranty|"
+    r"buds|watch|ipad|mac|pixel|galaxy|iphone|airpods|macbook|imac|thinkpad|ideapad|zenbook|vivobook|"
+    r"chromebook|ultrabook|notebook|surface|xps|inspiron|latitude|alienware|predator|legion|pavilion|"
+    r"spectre|omen|nitro|rog|tuf|bravia|walkman|quietcomfort|soundcore|jabra|sonos|marshall|skullcandy|"
+    r"boat|realme|redmi|poco|oppo|vivo|oneplus|honor|nokia|motorola|moto|huawei|xiaomi|infinix|tecno|"
+    r"itel|vizio|hisense|tcl|insignia|sceptre|sharp|toshiba|panasonic|philips|hitachi|rca|jvc|croma|"
+    r"kodak|karbonn|skywall|sansui|iffalcon|akira|sunbrite|garmin|fitbit|amazfit|gopro|dji|canon|nikon|"
+    r"epson|brother|hp|dell|asus|acer|lenovo|msi|gigabyte|razer|logitech|corsair|kingston|sandisk|"
+    r"seagate|anker|ugreen|baseus|belkin|remax|tp[\s-]?link|netgear|linksys|sennheiser|beats|bose|jbl|"
+    r"sony|lg|samsung|apple|google|microsoft|intel|amd|nvidia|nothing\s+(?:phone|ear)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FUZZY_DOMAIN_TERMS: tuple[str, ...] = (
+    "iphone", "galaxy", "pixel", "macbook", "laptop", "notebook", "chromebook",
+    "thinkpad", "ideapad", "zenbook", "headphones", "earbuds", "earphones",
+    "headset", "airpods", "smartphone", "charger", "powerbank", "smartwatch",
+    "monitor", "speaker", "printer", "television", "keyboard", "samsung",
+    "lenovo", "toshiba", "hisense", "logitech", "sennheiser", "bluetooth",
+    "wireless", "chromecast", "tablet",
+)
+_FUZZY_EXCLUDE: frozenset[str] = frozenset(
+    {"table", "tables", "painter", "pointer", "charge", "charged", "charges", "speak", "speaks", "print", "prints"}
+)
+
+_VALID_SHORT_PRODUCT_WORDS: frozenset[str] = frozenset(
+    {
+        "tv", "tvs", "pc", "pcs", "hp", "lg", "mi", "vw", "vu", "4k", "8k", "2k", "5g", "4g", "pd", "qc", "qi",
+        "m1", "m2", "m3", "m4", "m5", "i3", "i5", "i7", "i9", "ssd", "hdd", "ram", "cpu", "gpu", "rtx", "gtx",
+        "usb", "anc", "tws", "led", "lcd", "ips", "hdr", "aio", "nuc", "mac", "jbl", "msi", "tcl", "rca", "jvc",
+        "rog", "tuf", "xps", "gan", "mic", "dac", "amp", "ups", "nas", "sim", "nfc", "gps", "dpi", "rgb", "psu",
+        "aac", "tab", "pad", "hub", "box",
+    }
+)
+
+_SHORT_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
+    {
+        "hi", "hey", "yo", "sup", "ok", "kk", "ty", "thx", "np", "yes", "yep", "yup",
+        "no", "nah", "bye", "cya", "gn", "lol", "wow", "yay", "ily", "luv", "oh", "hmm",
+    }
+)
+
+_EXPLICIT_CONVERSATIONAL_RE = re.compile(
+    r"^(?:"
+    r"(?:hi|hello|hey|hiya|yo|howdy|greetings|sup)(?:\s+(?:there|assistant|bot|friend|buddy|everyone|all|my\s+friend))?|"
+    r"good\s+(?:morning|afternoon|evening|night)(?:\s+(?:my\s+friend|friend|everyone|all|assistant|bot))?|"
+    r"what(?:'s|s|\s+is)\s+up|"
+    r"(?:many\s+|big\s+)?(?:thanks|thank\s+you|thank\s+u|thx|ty|tysm)(?:\s+.*)?|"
+    r"(?:i\s+)?(?:really\s+)?appreciate\s+(?:it|that|you).*|much\s+appreciated|cheers|"
+    r"(?:i\s+)?(?:really\s+|so\s+)?(?:love|luv|like|miss|need|hate|adore)\s+(?:you|u)(?:\s+.*)?|ily|"
+    r"(?:do\s+you\s+)?(?:love|like|miss|need|remember|know)\s+me(?:\s+.*)?|"
+    r"(?:you(?:'re|\s+are)\s+)(?:the\s+best|awesome|amazing|great|wonderful|helpful|sweet|cool|nice|smart|cute|funny|brilliant|fantastic|my\s+.*)|"
+    r"(?:good|great|nice|awesome)\s+(?:job|work|bot|assistant)|well\s+done|"
+    r"(?:ok|okay|k|kk|alright|all\s+right|got\s+it|understood|i\s+see|makes\s+sense|sounds\s+good|noted|"
+    r"cool|nice|awesome|great|perfect|wonderful|sure|yes|yeah|yep|yup|no|nope|nah|sorry|excuse\s+me|"
+    r"no\s+problem|np|no\s+worries|you(?:'re|\s+are)\s+welcome|my\s+pleasure|never\s*mind|forget\s+it|"
+    r"nothing(?:\s+much)?|haha+|hehe+|lol|lmao|rofl|xd|wow|whoa|oh|hmm+|yay)|"
+    r"(?:bye|goodbye|good\s+bye|see\s+you|see\s+ya|cya|later|take\s+care|goodnight|gn)(?:\s+.*)?|"
+    r"have\s+a\s+(?:good|nice|great|wonderful)\s+(?:day|night|evening|one|weekend)|"
+    r"nice\s+to\s+meet\s+you|happy\s+birthday|good\s+luck|"
+    r"(?:how\s+about|and)\s+(?:you|u)|"
+    r"how\s+(?:are\s+you|is\s+it\s+going|are\s+things|is\s+your\s+day|old\s+are\s+you).*|"
+    r"how(?:'s|s)\s+(?:it\s+going|your\s+day).*|"
+    r"who\s+(?:are\s+you|made\s+you|created\s+you)|what\s+(?:are\s+you|can\s+you\s+do)|"
+    r"what(?:'s|s|\s+is)\s+your\s+name|are\s+you\s+(?:a\s+|an\s+|real|human|ai|bot|robot).*|"
+    r"tell\s+me\s+a\s+(?:joke|story)|sing\s+a\s+song|help(?:\s+me)?|test(?:ing)?|ping"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Command/question/article words that do not identify what product the user wants on their own.
+_INCOMPLETE_FILLER_WORDS: frozenset[str] = frozenset(
+    {
+        "please", "pls", "plz", "hey", "hi", "hello", "can", "could", "would", "will", "should",
+        "may", "might", "do", "does", "did", "is", "are", "am", "be", "you", "i", "im", "id",
+        "me", "my", "we", "us", "to", "for", "of", "in", "on", "at", "from", "with", "about",
+        "between", "a", "an", "the", "some", "any", "this", "that", "these", "those", "it",
+        "and", "or", "but", "so", "then", "also", "just", "only", "very", "really",
+        "show", "find", "search", "get", "give", "recommend", "suggest", "list", "tell",
+        "explain", "compare", "buy", "purchase", "shop", "check", "pick", "choose", "see",
+        "view", "browse", "look", "looking", "want", "need", "like", "trying", "help", "have",
+        "sell", "what", "whats", "which", "who", "where", "when", "why", "how", "much", "many",
+        "best", "top", "good", "great", "nice", "new", "vs", "versus",
+        "product", "products", "item", "items", "thing", "things", "something", "anything",
+        "stuff", "one", "ones", "option", "options",
+    }
+)
+
+_REQUEST_STARTER_WORDS: frozenset[str] = frozenset(
+    {
+        "show", "find", "search", "get", "give", "recommend", "suggest", "list", "tell",
+        "explain", "compare", "buy", "purchase", "shop", "pick", "choose", "browse", "look",
+        "looking", "want", "need", "best", "top", "budget", "cheap", "cheapest", "affordable",
+        "what", "whats", "which", "how", "where", "can", "could", "should", "do", "does",
+        "please", "pls", "product", "products", "item", "items", "something", "anything",
+    }
+)
+
+_REFINEMENT_WITH_HISTORY_RE = re.compile(
+    r"\b(?:"
+    r"cheaper|cheap|cheapest|budget|affordable|expensive|pricy|pricey|"
+    r"lower|higher|bigger|larger|smaller|lighter|heavier|faster|slower|longer|newer|older|stronger|quieter|louder|brighter|sharper|thinner|slimmer|"
+    r"alternatives?|instead|similar|different|another|other\s+(?:options?|ones?)|more\s+(?:options?|ones?)?|"
+    r"next\s+one|first\s+one|second\s+one|third\s+one|last\s+one|cheaper\s+ones?|best\s+one|which\s+one|"
+    r"compare\s+them|worth\s+it|pros\s+and\s+cons|tradeoffs?|difference(?:s)?|"
+    r"price|cost|rating|reviews?|warranty|color|colors|colour|colours|black|white|silver|blue|red|grey|gray|gold|pink|green|"
+    r"size|sizes|weight|dimensions?|available|in\s+stock|better"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|hiya|yo|howdy|greetings|sup|good\s+(?:morning|afternoon|evening)|what(?:'s|s|\s+is)\s+up)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_product_domain_signal(query: str) -> bool:
+    """True when `query` carries an explicit electronics, brand, spec, model, or price signal."""
+    constraints = extract_query_constraints(query)
+    if (
+        constraints["category"]
+        or constraints["brand"]
+        or constraints["max_price"] is not None
+        or constraints["min_price"] is not None
+    ):
+        return True
+    if _TECH_DOMAIN_RE.search(query) or _SPEC_QUANTITY_RE.search(query):
+        return True
+    tokens = tokenize(normalize_text(query))
+    for idx, tok in enumerate(tokens):
+        if _is_model_token(tok):
+            return True
+        if len(tok) >= 5 and tok not in _FUZZY_EXCLUDE:
+            for term in _FUZZY_DOMAIN_TERMS:
+                if abs(len(tok) - len(term)) <= 1 and DamerauLevenshtein.distance(tok, term) <= 1:
+                    return True
+        # Catch 2-word typos of compound device terms (e.g. "poweer bank" -> "powerbank")
+        if idx + 1 < len(tokens):
+            pair = tok + tokens[idx + 1]
+            if len(pair) >= 7:
+                for term in _FUZZY_DOMAIN_TERMS:
+                    if abs(len(pair) - len(term)) <= 1 and DamerauLevenshtein.distance(pair, term) <= 1:
+                        return True
+    return False
+
+
+def _history_has_product_anchor(history: list[dict[str, str]] | None) -> bool:
+    if not history:
+        return False
+    for turn in history:
+        if str(turn.get("role", "")).lower() != "user":
+            continue
+        content = str(turn.get("content") or "").strip()
+        if content and _has_product_domain_signal(content):
+            return True
+    return False
+
+
+def classify_chat_turn(
+    query: str,
+    history: list[dict[str, str]] | None = None,
+) -> str:
+    """Classify a chat turn into 'product', 'non_product' (casual/off-topic), or 'incomplete'."""
+    text = str(query or "").strip()
+    if not text:
+        return "incomplete"
+    cleaned = " ".join(re.sub(r"[^a-zA-Z0-9'\s]", " ", text).split())
+    if not cleaned:
+        return "non_product"
+
+    has_signal = _has_product_domain_signal(text)
+    if not has_signal and _EXPLICIT_CONVERSATIONAL_RE.fullmatch(cleaned):
+        return "non_product"
+
+    if has_signal:
+        return "product"
+
+    tokens = [t.replace("'", "") for t in cleaned.lower().split() if t.replace("'", "")]
+    if not tokens:
+        return "incomplete"
+
+    has_anchor = _history_has_product_anchor(history)
+    remaining_after_filler = [t for t in tokens if t not in _INCOMPLETE_FILLER_WORDS]
+
+    # Valid multi-turn refinement with prior product context (e.g. "cheaper?", "show me more options")
+    if has_anchor and _REFINEMENT_WITH_HISTORY_RE.search(cleaned):
+        if not re.match(r"^(?:you(?:'re|\s+are)|u\s+r)\b", cleaned, re.IGNORECASE):
+            if remaining_after_filler or re.search(
+                r"\b(?:which\s+one|compare\s+them|more\s+options?|other\s+options?|more|another|cheaper|better|worth\s+it|alternatives?|similar)\b",
+                cleaned,
+                re.IGNORECASE,
+            ):
+                return "product"
+
+    # Incomplete request fragments (e.g. "show me", "find me", "i want", "recommend", "what is the best")
+    if not remaining_after_filler:
+        if any(t in _REQUEST_STARTER_WORDS for t in tokens):
+            return "incomplete"
+        return "non_product"
+
+    # Bare budget/refinement modifiers with no product and no prior context (e.g. "show me budget", "cheap")
+    if not has_anchor and all(
+        t in (
+            _INCOMPLETE_FILLER_WORDS
+            | {"budget", "cheap", "cheapest", "affordable", "cheaper", "expensive", "price", "cost",
+               "more", "other", "another", "better", "smaller", "bigger"}
+        )
+        for t in tokens
+    ):
+        return "incomplete"
+
+    # Truncated / unfinished word (standalone like "lap", "pho", "sho", or after request starter like "show me lap")
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if len(tok) <= 3 and tok not in _VALID_SHORT_PRODUCT_WORDS and tok not in _SHORT_CONVERSATIONAL_WORDS:
+            return "incomplete"
+        if len(tok) >= 3 and any(term.startswith(tok) and term != tok for term in _FUZZY_DOMAIN_TERMS):
+            return "incomplete"
+    elif (
+        len(remaining_after_filler) == 1
+        and any(t in _REQUEST_STARTER_WORDS for t in tokens)
+        and len(remaining_after_filler[0]) >= 2
+        and any(term.startswith(remaining_after_filler[0]) and term != remaining_after_filler[0] for term in _FUZZY_DOMAIN_TERMS)
+    ):
+        return "incomplete"
+
+    # Everything else without product/domain signal is normal conversation or off-topic chat
+    return "non_product"
+
+
+def is_conversational_query(query: str, history: list[dict[str, str]] | None = None) -> bool:
+    """True for non-product / casual conversation that should not retrieve catalog items."""
+    return classify_chat_turn(query, history) == "non_product"
+
+
+def is_incomplete_query(query: str, history: list[dict[str, str]] | None = None) -> bool:
+    """True for incomplete words or unfinished requests that need user clarification."""
+    return classify_chat_turn(query, history) == "incomplete"
+
+
+def _conversational_fallback_reply(query: str) -> str:
+    if _GREETING_RE.match(query):
+        return (
+            "Hello! I'm CatalogSearch Assistant. Ask me to find, compare, or recommend "
+            "phones, laptops, PCs, TVs, headphones, chargers, or other electronics."
+        )
+    return (
+        "Thank you! Feel free to ask anytime if you'd like help finding or comparing electronics."
+    )
+
+
+def _incomplete_fallback_reply() -> str:
+    return (
+        "Your message looks incomplete. Please type a more complete word or sentence telling me "
+        "what product, category, brand, or budget you're looking for (for example, "
+        '"budget TV under $200" or "laptop for programming").'
+    )
+
+
+_ANAPHORA_CLAUSE_RE = re.compile(r"\b(?:from|with|to|for)\b", re.IGNORECASE)
 
 
 def _has_category(text: str) -> bool:
     return extract_query_constraints(text)["category"] is not None
 
 
-def _is_follow_up(query: str) -> bool:
+def _has_anaphoric_subject(query: str) -> bool:
+    """True for follow-ups like 'which one can cast from laptop?' whose subject is anaphoric."""
+    lead = _ANAPHORA_CLAUSE_RE.split(query, maxsplit=1)[0]
+    return bool(_ANAPHORA_RE.search(lead)) and not _has_category(lead)
+
+
+def _is_follow_up(query: str, *, has_anchor: bool = True) -> bool:
     """Heuristically decide whether a query only makes sense given earlier turns."""
+    probe_history = [{"role": "user", "content": "laptop"}] if has_anchor else None
+    if classify_chat_turn(query, probe_history) != "product":
+        return False
+    if _has_anaphoric_subject(query):
+        return True
     if _has_category(query):
         return False  # names its own device type -> standalone (user switched topic)
     if _LEADING_CUE_RE.match(query) or _REFINEMENT_START_RE.match(query):
@@ -923,7 +1440,17 @@ def _is_follow_up(query: str) -> bool:
         return True
     if _QUESTION_START_RE.match(query):
         return False
-    return len(query.split()) <= MAX_FOLLOW_UP_WORDS
+    if len(query.split()) <= MAX_FOLLOW_UP_WORDS:
+        constraints = extract_query_constraints(query)
+        return bool(
+            constraints["brand"]
+            or constraints["budget_oriented"]
+            or constraints["max_price"] is not None
+            or constraints["min_price"] is not None
+            or any(ch.isdigit() for ch in query)
+            or _REFINEMENT_WITH_HISTORY_RE.search(query)
+        )
+    return False
 
 
 def _merge_follow_up(query: str, anchor: str | None) -> str:
@@ -1005,6 +1532,24 @@ def _retrieve_single_arm(
     return candidates
 
 
+def _filter_relevant_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    min_relative_score: float = RAG_MIN_RELATIVE_SCORE,
+) -> list[dict[str, Any]]:
+    """Drop weak trailing hits far below the top candidate instead of padding to top_k."""
+    if not candidates:
+        return []
+    top_score = _valid_number(candidates[0].get("score"))
+    if top_score is None or top_score <= 0:
+        return candidates
+    floor = top_score * min_relative_score
+    filtered = [
+        item for item in candidates if (_valid_number(item.get("score")) or 0.0) >= floor
+    ]
+    return filtered or candidates[:1]
+
+
 def _retrieve_for_rag(
     query: str,
     retriever: ProductRetriever,
@@ -1013,8 +1558,12 @@ def _retrieve_for_rag(
 ) -> list[dict[str, Any]]:
     """Retrieve grounded products using hybrid search + inferred category/budget constraints.
 
-    Follow-up questions are first condensed with `history` so they keep the prior topic.
+    Non-product conversation and incomplete fragments skip catalog retrieval; valid follow-up
+    questions are condensed with `history` so they keep the prior topic.
     """
+    if classify_chat_turn(query, history) != "product":
+        return []
+
     query = condense_query(query, history)
     constraints = extract_query_constraints(query)
     inferred_cat = constraints["category"]
@@ -1028,15 +1577,14 @@ def _retrieve_for_rag(
         arm_results: list[list[dict[str, Any]]] = []
         for sub_q in sub_queries:
             sub_cat = extract_query_constraints(sub_q)["category"] or inferred_cat
-            arm_results.append(
-                _retrieve_single_arm(
-                    query=sub_q,
-                    retriever=retriever,
-                    top_k=per_arm_k,
-                    inferred_cat=sub_cat,
-                    max_price=max_price,
-                )
+            arm_hits = _retrieve_single_arm(
+                query=sub_q,
+                retriever=retriever,
+                top_k=per_arm_k,
+                inferred_cat=sub_cat,
+                max_price=max_price,
             )
+            arm_results.append(_filter_relevant_candidates(arm_hits))
         merged: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         for rank in range(per_arm_k):
@@ -1060,19 +1608,26 @@ def _retrieve_for_rag(
         inferred_cat=inferred_cat,
         max_price=max_price,
     )
+    candidates = _filter_relevant_candidates(candidates)
 
-    # When user asks for "budget" / "cheap" / "affordable", prioritize affordable relevant options
+    # When user asks for "budget" / "cheap" / "affordable", balance relevance with affordability
     if budget_oriented and len(candidates) > 1:
         priced = [c for c in candidates if _valid_number(c.get("price")) is not None]
         if priced:
             prices = [float(c["price"]) for c in priced]
             min_p, max_p = min(prices), max(prices)
-            span = max(max_p - min_p, 1.0)
+            price_span = max(max_p - min_p, 1.0)
+            rel_scores = [_valid_number(c.get("score")) or 0.0 for c in priced]
+            min_s, max_s = min(rel_scores), max(rel_scores)
+            score_span = max_s - min_s
             scored = []
-            for idx, item in enumerate(priced):
-                rel_rank_score = 1.0 - (idx / max(len(priced), 1))
-                affordability = 1.0 - ((float(item["price"]) - min_p) / span)
-                combined = 0.45 * rel_rank_score + 0.55 * affordability
+            for idx, (item, raw_score) in enumerate(zip(priced, rel_scores)):
+                if score_span > 1e-9:
+                    rel_score = (raw_score - min_s) / score_span
+                else:
+                    rel_score = 1.0 - (idx / max(len(priced), 1))
+                affordability = 1.0 - ((float(item["price"]) - min_p) / price_span)
+                combined = 0.55 * rel_score + 0.45 * affordability
                 scored.append((combined, item))
             scored.sort(key=lambda pair: pair[0], reverse=True)
             candidates = [item for _, item in scored]
@@ -1102,19 +1657,77 @@ def _prepare_rag(
     history: list[dict[str, str]] | None,
     top_k: int,
     retriever: ProductRetriever | None,
-) -> tuple[list[dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str, list[dict[str, str]] | None]:
+    turn_kind = classify_chat_turn(query, history)
+    if turn_kind == "incomplete":
+        return (
+            [],
+            (
+                "No catalog products were retrieved because the user's message is incomplete or too vague. "
+                "Do NOT list, repeat, or recommend any products. Politely ask the user to type a more "
+                "complete word or sentence specifying the product, category, brand, or budget they want "
+                "(for example, 'budget TV under $200' or 'laptop for programming')."
+            ),
+            None,
+        )
+    if turn_kind == "non_product":
+        return (
+            [],
+            (
+                "No catalog products were retrieved because this is a casual or non-shopping message. "
+                "Respond briefly and naturally without recommending or listing any products."
+            ),
+            history,
+        )
     active_retriever = retriever or get_retriever()
     products = _retrieve_for_rag(query=query, retriever=active_retriever, top_k=top_k, history=history)
-    return products, format_product_context(products)
+    return products, format_product_context(products), history
+
+
+def align_products_with_answer(
+    answer: str,
+    candidate_products: list[dict[str, Any]],
+    grounding: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Keep only candidate products referenced in `answer` and remap `[n]` citations cleanly."""
+    if not candidate_products:
+        return answer, []
+
+    cited_ids = list(dict.fromkeys(grounding.get("cited_product_ids") or []))
+    if not cited_ids:
+        return answer, []
+
+    by_id = {str(p.get("product_id") or ""): (idx, p) for idx, p in enumerate(candidate_products, start=1)}
+    selected: list[tuple[int, dict[str, Any]]] = [
+        by_id[pid] for pid in cited_ids if pid in by_id
+    ]
+    if not selected:
+        return answer, []
+
+    # Keep candidate order when citations are a subset so `[n]` stays monotonic unless reordered
+    old_to_new = {old_idx: new_idx for new_idx, (old_idx, _) in enumerate(selected, start=1)}
+    if any(old != new for old, new in old_to_new.items()):
+        def _remap_index(match: re.Match[str]) -> str:
+            old_idx = int(match.group(1))
+            if old_idx in old_to_new:
+                return f"[{old_to_new[old_idx]}]"
+            return match.group(0)
+
+        answer = _INDEX_REF_RE.sub(_remap_index, answer)
+
+    aligned_products = [prod for _, prod in selected]
+    return answer, aligned_products
 
 
 def _final_fields(
     answer: str, products: list[dict[str, Any]], query: str, client: BaseLLMClient
-) -> dict[str, Any]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     answer = normalize_markdown_answer(answer)
     grounding = analyze_grounding(answer, products, query=query)
-    return {
-        "answer": answer,
+    aligned_answer, aligned_products = align_products_with_answer(answer, products, grounding)
+    grounding["cited_product_ids"] = [str(p.get("product_id") or "") for p in aligned_products]
+    return aligned_products, {
+        "answer": aligned_answer,
         "grounded": grounding["grounded"],
         "grounding": grounding,
         "used_fallback": isinstance(client, GroundedFallbackClient),
@@ -1131,11 +1744,11 @@ async def generate_answer(
 ) -> dict[str, Any]:
     """Module contract: returns {'answer', 'retrieved_products', 'grounded', 'grounding': {...},
     'used_fallback': bool, 'provider': str}."""
-    products, context = _prepare_rag(query, history, top_k, retriever)
+    products, context, llm_history = _prepare_rag(query, history, top_k, retriever)
 
     client = llm_client or _select_llm_client()
     try:
-        answer = await client.generate(query=query, context=context, history=history)
+        answer = await client.generate(query=query, context=context, history=llm_history)
         if not answer.strip():
             raise ValueError("LLM returned an empty answer")
     except Exception as exc:
@@ -1145,9 +1758,10 @@ async def generate_answer(
             "LLM provider '%s' failed (%s); falling back to grounded extractive summary.", client.provider, exc
         )
         client = GroundedFallbackClient()
-        answer = await client.generate(query=query, context=context, history=history)
+        answer = await client.generate(query=query, context=context, history=llm_history)
 
-    return {"retrieved_products": products, **_final_fields(answer, products, query, client)}
+    aligned_products, fields = _final_fields(answer, products, query, client)
+    return {"retrieved_products": aligned_products, **fields}
 
 
 async def generate_answer_stream(
@@ -1161,15 +1775,16 @@ async def generate_answer_stream(
 
     If the LLM fails (even mid-stream) a `fallback` event is emitted - clients must discard any
     text received so far - followed by the extractive fallback answer as `token` events.
+    The final `done` event also carries the answer-aligned `retrieved_products` list.
     Each event is {'event': str, 'data': dict}; use `format_sse()` to serialize for HTTP.
     """
-    products, context = _prepare_rag(query, history, top_k, retriever)
+    products, context, llm_history = _prepare_rag(query, history, top_k, retriever)
     yield {"event": "sources", "data": {"retrieved_products": products}}
 
     client = llm_client or _select_llm_client()
     parts: list[str] = []
     try:
-        async for chunk in client.generate_stream(query=query, context=context, history=history):
+        async for chunk in client.generate_stream(query=query, context=context, history=llm_history):
             parts.append(chunk)
             yield {"event": "token", "data": {"token": chunk}}
         if not "".join(parts).strip():
@@ -1186,8 +1801,9 @@ async def generate_answer_stream(
         client = GroundedFallbackClient()
         parts = []
         yield {"event": "fallback", "data": {"reason": "llm_error", "failed_provider": failed_provider}}
-        async for chunk in client.generate_stream(query=query, context=context, history=history):
+        async for chunk in client.generate_stream(query=query, context=context, history=llm_history):
             parts.append(chunk)
             yield {"event": "token", "data": {"token": chunk}}
 
-    yield {"event": "done", "data": _final_fields("".join(parts).strip(), products, query, client)}
+    aligned_products, fields = _final_fields("".join(parts).strip(), products, query, client)
+    yield {"event": "done", "data": {**fields, "retrieved_products": aligned_products}}

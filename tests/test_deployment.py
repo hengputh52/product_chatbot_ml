@@ -998,3 +998,320 @@ def test_rag_markdown_table_normalization_and_fallback_table():
     assert "| --- | --- |" in res["answer"]
     assert "[1]" in res["answer"]
     assert res["grounded"] is True
+
+
+def _tv_and_laptop_retriever() -> ProductRetriever:
+    records = [
+        {
+            "product_id": "tv_vw24",
+            "title": "VW 60 cm (24 inches) Premium Series HD Ready LED TV VW24A (Black)",
+            "description": "Budget 24-inch HD Ready LED TV.",
+            "brand": "Unknown",
+            "category": "tv",
+            "price": 68.83,
+            "rating": 4.2,
+            "source": "test",
+        },
+        {
+            "product_id": "tv_vw32",
+            "title": "VW 80 cm (32 inches) Frameless Series HD Ready LED TV VW32A (Black)",
+            "description": "Budget 32-inch frameless LED TV.",
+            "brand": "Unknown",
+            "category": "tv",
+            "price": 84.53,
+            "rating": 4.3,
+            "source": "test",
+        },
+        {
+            "product_id": "tv_croma",
+            "title": "Croma 80 cm (32 Inches) HD Ready LED TV (CREL7369, Black)",
+            "description": "Affordable 32-inch LED TV.",
+            "brand": "Unknown",
+            "category": "tv",
+            "price": 89.25,
+            "rating": 4.1,
+            "source": "test",
+        },
+        {
+            "product_id": "tv_vizio_cast",
+            "title": "VIZIO 32-inch D-Series Full HD 720p Smart TV with Apple AirPlay and Chromecast Built-in, D32h-J09",
+            "description": "Budget Smart TV with Apple AirPlay and Chromecast Built-in for casting from laptops.",
+            "brand": "Vizio",
+            "category": "tv",
+            "price": 109.99,
+            "rating": 4.5,
+            "source": "test",
+        },
+        {
+            "product_id": "tv_toshiba",
+            "title": "Toshiba 108 cm (43 inches) V Series Full HD Smart Android LED TV 43V35KP (Silver)",
+            "description": "43-inch Smart Android LED TV.",
+            "brand": "Toshiba",
+            "category": "tv",
+            "price": 265.58,
+            "rating": 4.4,
+            "source": "test",
+        },
+        {
+            "product_id": "hp_simolio",
+            "title": "SIMOLIO Wireless Headphones for TV Watching with Transmitter/Charging Dock 2 in 1, 2.4G Wireless Earbuds for TV Listening",
+            "description": "Wireless headphones for TV listening.",
+            "brand": "Unknown",
+            "category": "headphones",
+            "price": 79.99,
+            "rating": 4.4,
+            "source": "test",
+        },
+        {
+            "product_id": "lap_air",
+            "title": "Apple MacBook Air 13-inch M2 8GB 256GB",
+            "description": "Lightweight Apple laptop.",
+            "brand": "Apple",
+            "category": "laptop",
+            "price": 799.0,
+            "rating": 4.8,
+            "source": "test",
+        },
+        {
+            "product_id": "lap_pro_m2",
+            "title": "Apple MacBook Pro 14 M2 Pro 16GB 1TB",
+            "description": "Pro Apple laptop.",
+            "brand": "Apple",
+            "category": "laptop",
+            "price": 2289.0,
+            "rating": 4.9,
+            "source": "test",
+        },
+        {
+            "product_id": "lap_pro_max",
+            "title": "Apple MacBook Pro 14 M2 Max 32GB 1TB",
+            "description": "Flagship Apple laptop.",
+            "brand": "Apple",
+            "category": "laptop",
+            "price": 2589.0,
+            "rating": 4.9,
+            "source": "test",
+        },
+        {
+            "product_id": "lap_dell",
+            "title": "Dell Latitude E7450 14in Business Laptop i5 8GB 256GB SSD",
+            "description": "Budget renewed Dell laptop.",
+            "brand": "Dell",
+            "category": "laptop",
+            "price": 149.98,
+            "rating": 4.2,
+            "source": "test",
+        },
+    ]
+    return ProductRetriever.from_products([clean_product_record(r) for r in records])
+
+
+def test_conversational_messages_return_no_products_even_with_history():
+    from catalogsearch.deployment.rag import classify_chat_turn, is_conversational_query, is_incomplete_query
+
+    retriever = _tv_and_laptop_retriever()
+    history = [
+        {"role": "user", "content": "best apple laptop"},
+        {"role": "assistant", "content": "I recommend the Apple MacBook Air 13-inch M2 ($799.00)."},
+    ]
+
+    for msg in (
+        "i love you",
+        "i miss you",
+        "i need you",
+        "do you miss me?",
+        "Thank you!",
+        "hello",
+        "ok got it",
+        "you are awesome",
+        "you are so smart",
+        "tell me a joke",
+        "what is the weather today?",
+        "i am bored",
+    ):
+        assert is_conversational_query(msg, history) is True, msg
+        assert classify_chat_turn(msg, history) == "non_product", msg
+        assert condense_query(msg, history) == msg
+
+    assert is_conversational_query("what about under $800?") is False
+    assert is_conversational_query("show me budget tv") is False
+
+    # LLM replies warmly to "i love you", "i miss you", "i need you" -> zero products returned
+    friendly_reply = "Thank you! If you have any more questions about Apple laptops or anything else, feel free to ask."
+    for casual in ("i love you", "i miss you", "i need you"):
+        llm = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": friendly_reply}}]}))
+        res = asyncio.run(generate_answer(casual, history=history, top_k=5, retriever=retriever, llm_client=llm))
+        assert res["answer"] == friendly_reply
+        assert res["retrieved_products"] == []
+
+        fb = asyncio.run(
+            generate_answer(casual, history=history, top_k=5, retriever=retriever, llm_client=GroundedFallbackClient())
+        )
+        assert fb["retrieved_products"] == []
+        assert "thank you" in fb["answer"].lower()
+
+        stream_events = _collect(
+            generate_answer_stream(
+                casual,
+                history=history,
+                top_k=5,
+                retriever=retriever,
+                llm_client=GroundedFallbackClient(),
+            )
+        )
+        assert stream_events[0]["event"] == "sources"
+        assert stream_events[0]["data"]["retrieved_products"] == []
+        assert stream_events[-1]["event"] == "done"
+        assert stream_events[-1]["data"]["retrieved_products"] == []
+
+    # Incomplete sentences and partial words ask for clarification with zero products (even with TV history)
+    tv_history = [
+        {"role": "user", "content": "show me budget tv"},
+        {"role": "assistant", "content": "Consider the VW 24-inch LED TV ($68.83)."},
+    ]
+    for incomplete in ("show me", "show me a", "find me", "i want", "i need", "recommend", "compare", "best", "lap", "pho", "show me lap"):
+        assert is_incomplete_query(incomplete, tv_history) is True, incomplete
+        assert classify_chat_turn(incomplete, tv_history) == "incomplete", incomplete
+        assert condense_query(incomplete, tv_history) == incomplete
+
+    # Check both fallback client and LLM client on "show me" with prior TV history
+    fb_inc = asyncio.run(
+        generate_answer("show me", history=tv_history, top_k=5, retriever=retriever, llm_client=GroundedFallbackClient())
+    )
+    assert fb_inc["retrieved_products"] == []
+    assert "more complete" in fb_inc["answer"].lower()
+
+    recorded_requests: list[dict] = []
+    clarify_reply = "Could you please type a more complete request, such as the product type, brand, or budget?"
+    llm_inc = _mock_openai(
+        lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": clarify_reply}}]}),
+        requests=recorded_requests,
+    )
+    res_inc = asyncio.run(generate_answer("show me", history=tv_history, top_k=5, retriever=retriever, llm_client=llm_inc))
+    assert res_inc["retrieved_products"] == []
+    assert res_inc["answer"] == clarify_reply
+    # Prior TV history is NOT passed to the LLM for incomplete stubs so it won't dump old TVs
+    assert len(recorded_requests[0]["messages"]) == 2  # system + current user message only
+
+    # Streaming for "show me" emits empty sources and empty done.retrieved_products
+    inc_stream = _collect(
+        generate_answer_stream("show me", history=tv_history, top_k=5, retriever=retriever, llm_client=GroundedFallbackClient())
+    )
+    assert inc_stream[0]["event"] == "sources" and inc_stream[0]["data"]["retrieved_products"] == []
+    assert inc_stream[-1]["event"] == "done" and inc_stream[-1]["data"]["retrieved_products"] == []
+    assert "more complete" in inc_stream[-1]["data"]["answer"].lower()
+
+
+def test_tv_queries_exclude_headphones_and_laptops_and_align_to_answer():
+    retriever = _tv_and_laptop_retriever()
+
+    # 1) "show me budget tv" must only retrieve TVs (never SIMOLIO TV headphones), and
+    #    when the LLM only recommends 2 of them, only those 2 are returned (not padded to 5).
+    tv_answer = (
+        "Here are two great budget TVs:\n\n"
+        "| Product | Price | Highlights |\n"
+        "|---|---|---|\n"
+        "| VW 24-inch HD Ready LED TV (VW24A) | $68.83 | Compact 24-inch budget LED TV |\n"
+        "| VW 32-inch Frameless LED TV (VW32A) | $84.53 | Larger 32-inch frameless screen |"
+    )
+    llm_tv = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": tv_answer}}]}))
+    res_tv = asyncio.run(generate_answer("show me budget tv", top_k=5, retriever=retriever, llm_client=llm_tv))
+    assert [p["product_id"] for p in res_tv["retrieved_products"]] == ["tv_vw24", "tv_vw32"]
+    assert all(p["category"] == "tv" for p in res_tv["retrieved_products"])
+    assert res_tv["grounded"] is True
+
+    # 2) "show me budget TV that can cast from laptop" must retrieve TVs (not laptops!),
+    #    and align strictly to the single Smart TV recommended in the answer (even when the
+    #    intro sentence mentions shared features like Chromecast Built-in and AirPlay).
+    cast_answer = (
+        "Here are budget Smart TVs that support casting from a laptop via Chromecast Built-in and AirPlay:\n\n"
+        "The **VIZIO 32-inch D-Series Full HD 720p Smart TV** ($109.99) includes Apple AirPlay "
+        "and Chromecast Built-in so you can cast directly from a laptop."
+    )
+    llm_cast = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": cast_answer}}]}))
+    res_cast = asyncio.run(
+        generate_answer("show me budget TV that can cast from laptop", top_k=5, retriever=retriever, llm_client=llm_cast)
+    )
+    assert [p["product_id"] for p in res_cast["retrieved_products"]] == ["tv_vizio_cast"]
+    assert res_cast["grounded"] is True
+
+    # 3) Anaphoric follow-up ("which one can cast from laptop?") keeps TV topic from history
+    tv_history = [
+        {"role": "user", "content": "show me budget tv"},
+        {"role": "assistant", "content": tv_answer},
+    ]
+    assert "budget tv" in condense_query("which one can cast from laptop?", tv_history).lower()
+    res_followup = asyncio.run(
+        generate_answer(
+            "which one can cast from laptop?",
+            history=tv_history,
+            top_k=5,
+            retriever=retriever,
+            llm_client=llm_cast,
+        )
+    )
+    assert [p["product_id"] for p in res_followup["retrieved_products"]] == ["tv_vizio_cast"]
+
+    # 4) When an answer makes no product recommendations, retrieved_products is empty
+    generic_note = (
+        "Note: The catalog does not explicitly list casting capabilities, "
+        "but Smart Android TVs generally support casting from laptops."
+    )
+    llm_none = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": generic_note}}]}))
+    res_none = asyncio.run(
+        generate_answer("show me budget TV that can cast from laptop", top_k=5, retriever=retriever, llm_client=llm_none)
+    )
+    assert res_none["retrieved_products"] == []
+
+
+def test_sibling_disambiguation_and_index_remapping_on_alignment():
+    retriever = _tv_and_laptop_retriever()
+
+    # Sibling disambiguation: recommending only MacBook Air ($799) must not pull in MacBook Pro M2 Pro / M2 Max
+    air_only = "For portability and value, I recommend the **Apple MacBook Air 13-inch M2** at $799.00."
+    llm_air = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": air_only}}]}))
+    res_air = asyncio.run(generate_answer("best apple laptop", top_k=5, retriever=retriever, llm_client=llm_air))
+    assert [p["product_id"] for p in res_air["retrieved_products"]] == ["lap_air"]
+    assert res_air["grounded"] is True
+
+    # Citation index remapping: if LLM references [1] and [3] out of 3 candidates, [3] becomes [2]
+    from catalogsearch.deployment.rag import align_products_with_answer
+
+    cands = [
+        {"product_id": "p1", "title": "VW 24 LED TV VW24A", "price": 68.83},
+        {"product_id": "p2", "title": "VW 32 LED TV VW32A", "price": 84.53},
+        {"product_id": "p3", "title": "Toshiba 43 Smart Android TV 43V35KP", "price": 265.58},
+    ]
+    ans = "Consider [1] VW 24 LED TV VW24A ($68.83) or [3] Toshiba 43 Smart Android TV 43V35KP ($265.58)."
+    g = analyze_grounding(ans, cands)
+    remapped_ans, aligned = align_products_with_answer(ans, cands, g)
+    assert [p["product_id"] for p in aligned] == ["p1", "p3"]
+    assert "[1]" in remapped_ans and "[2]" in remapped_ans and "[3]" not in remapped_ans
+
+
+def test_chat_stream_done_carries_answer_aligned_products(monkeypatch):
+    from catalogsearch.deployment import rag as rag_mod
+
+    retriever = _tv_and_laptop_retriever()
+    single_tv_answer = "Best pick: **VIZIO 32-inch D-Series Full HD 720p Smart TV** ($109.99) with Chromecast Built-in."
+
+    def _sse(_req: httpx.Request) -> httpx.Response:
+        deltas = [{"content": single_tv_answer}]
+        body = "".join(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas) + "data: [DONE]\n\n"
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(rag_mod, "get_retriever", lambda: retriever)
+    monkeypatch.setattr(rag_mod, "_select_llm_client", lambda provider=None: _mock_openai(_sse))
+
+    with TestClient(create_app()) as client:
+        resp = client.post(
+            "/api/v1/chat/stream",
+            json={"query": "show me budget TV that can cast from laptop", "top_k": 5},
+        )
+    assert resp.status_code == 200
+    events = _parse_sse_events(resp.text)
+    assert events[0][0] == "sources"
+    assert all(p["category"] == "tv" for p in events[0][1]["retrieved_products"])
+    assert events[-1][0] == "done"
+    assert [p["product_id"] for p in events[-1][1]["retrieved_products"]] == ["tv_vizio_cast"]
+    assert events[-1][1]["grounded"] is True

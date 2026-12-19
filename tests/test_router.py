@@ -95,3 +95,17 @@ def test_merge_hybrid_products_dedupes_and_keeps_rag_first():
     ir = [{"product_id": "b"}, {"product_id": "c"}, {"product_id": "d"}]
     merged = merge_hybrid_products(rag, ir, limit=3)
     assert [p["product_id"] for p in merged] == ["a", "b", "c"]
+
+
+def test_conversational_query_routes_to_rag_with_no_products(tmp_path: Path):
+    history = [{"role": "user", "content": "show me budget tv"}]
+    for query in ("i love you", "i miss you", "i need you", "show me", "lap"):
+        for label, conf in (("search", 0.55), ("search", 0.92), ("info", 0.85)):
+            out = _route(
+                query,
+                StubClassifier(label, conf),
+                tmp_path,
+                history=history,
+            )
+            assert out["route"] == ROUTE_RAG
+            assert out["result"]["retrieved_products"] == []

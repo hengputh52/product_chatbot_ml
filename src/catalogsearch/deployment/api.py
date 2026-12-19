@@ -644,6 +644,7 @@ async def _stream_chat_events(
                             collected_tokens.append(data_obj["delta"])
                         if "retrieved_products" in data_obj and isinstance(data_obj["retrieved_products"], list):
                             collected_products = _sanitize_products_for_storage(data_obj["retrieved_products"])
+                            data_obj = {**data_obj, "retrieved_products": collected_products}
                         if "grounded" in data_obj:
                             collected_grounded = bool(data_obj["grounded"])
 

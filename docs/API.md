@@ -237,10 +237,10 @@ npx openapi-typescript http://127.0.0.1:8000/openapi.json -o src/types/catalogse
 
 | Event | `data` payload | Client action |
 |---|---|---|
-| `sources` | `{ retrieved_products: ProductItem[], conversation_id? }` | Render the product cards immediately |
+| `sources` | `{ retrieved_products: ProductItem[], conversation_id? }` | Render candidate product cards (empty for conversational messages) |
 | `token` | `{ token: string }` (repeated) | Append `token` to the answer bubble |
 | `fallback` | `{ reason: "llm_error", failed_provider: string }` *(only if the LLM fails)* | **Clear** the answer text received so far; the extractive answer follows as new `token` events |
-| `done` | `{ answer, grounded, grounding, used_fallback, provider, conversation_id? }` | Replace the bubble with `answer`, show the grounded badge |
+| `done` | `{ answer, grounded, grounding, retrieved_products, used_fallback, provider, conversation_id? }` | Replace the bubble with `answer`, sync product cards with `retrieved_products`, show the grounded badge |
 
 ```ts
 export async function streamChat(
@@ -250,7 +250,7 @@ export async function streamChat(
     sources?: (p: ProductItem[]) => void;
     token?: (text: string) => void;
     reset?: () => void;
-    done?: (r: Omit<ChatResult, "retrieved_products">) => void;
+    done?: (r: ChatResult) => void;
   }
 ) {
   const res = await fetch(`${API_BASE}/chat/stream`, {

@@ -8,7 +8,7 @@ from typing import Any
 
 from catalogsearch import config
 from catalogsearch.deployment.predict import IntentClassifierService, classify_intent
-from catalogsearch.deployment.rag import BaseLLMClient, generate_answer
+from catalogsearch.deployment.rag import BaseLLMClient, classify_chat_turn, generate_answer
 from catalogsearch.deployment.retrieval import ProductRetriever
 from catalogsearch.monitoring.query_logger import log_query_event
 
@@ -93,7 +93,16 @@ async def route_query(
     confidence = float(prediction["confidence"])
     rag_k = min(top_k, config.RAG_TOP_K)
 
-    if is_ambiguous(confidence, confidence_threshold):
+    if classify_chat_turn(query, history) != "product":
+        result = await generate_answer(
+            query=query,
+            history=history,
+            top_k=rag_k,
+            retriever=retriever,
+            llm_client=llm_client,
+        )
+        route_name = ROUTE_RAG
+    elif is_ambiguous(confidence, confidence_threshold):
         search_products = _run_retrieval(query, method, top_k, category, max_price, retriever)
         rag_result = await generate_answer(
             query=query,
