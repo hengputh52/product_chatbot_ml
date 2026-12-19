@@ -35,6 +35,14 @@ OUTLIER_TITLE = re.compile(
     r"|(?=.*\bcisco\b)(?=.*\bvpn\b)(?=.*\brouter\b)", re.I,
 )
 ACCESSORY_TITLE = re.compile(r"\b(?:cases?|covers?|sleeves?|screen protectors?|lens protectors?)\b", re.I)
+TV_ACCESSORY_TITLE = re.compile(
+    r"\b(?:tv\s+stands?|tv\s+mounts?|wall\s+mounts?|tv\s+frames?|tv\s+legs?|replacement\s+leg|remote\s+controls?|antennas?)\b",
+    re.I,
+)
+NON_TV_TITLE = re.compile(
+    r"\b(?:socks|batman|joker|tv\s+series|television\s+series|microwave\s+oven)\b",
+    re.I,
+)
 
 
 def catalog_category(category: str, title: str) -> str:
@@ -48,6 +56,11 @@ def catalog_category(category: str, title: str) -> str:
     if category == "headphones" and re.search(r"\bcharging case\b", primary_title, re.I):
         if not re.search(r"\breplacement\b|\bcase (?:for|cover)\b", primary_title, re.I):
             return category
+    if category == "tv":
+        if NON_TV_TITLE.search(title):
+            return "other"
+        if TV_ACCESSORY_TITLE.search(primary_title):
+            return "accessories"
     if category in {"apple", "phone", "smartphone", "tablet", "laptop", "headphones"} and ACCESSORY_TITLE.search(primary_title):
         return "accessories"
     return category

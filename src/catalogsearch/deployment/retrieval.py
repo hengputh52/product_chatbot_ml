@@ -36,23 +36,60 @@ MAC_LAPTOP_ALIAS_RE = re.compile(
     r"\b(mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac)\b",
     re.I,
 )
+_CLAUSE_BOUNDARY_RE = re.compile(r"\b(?:for|with|from|that|which|to)\b", re.I)
+_CASTING_CUE_RE = re.compile(r"\b(?:cast|casting|screen\s*mirror(?:ing)?|mirror(?:ing)?)\b", re.I)
 
 # Order matters: check accessories/peripherals before primary devices
 # (e.g. "laptop charger" -> charger, "iphone case" -> accessories, "power bank for laptop" -> power_bank)
 CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("accessories", re.compile(r"\b(cases?|covers?|straps?|stands?|cables?|keyboards?|mouse|sleeves?|bags?|screen\s+protectors?)\b", re.I)),
-    ("power_bank", re.compile(r"\b(power\s*bank|powerbank|portable\s+(?:battery|charger)|external\s+battery|battery\s+pack)\b", re.I)),
-    ("charger", re.compile(r"\b(charger|charging\s+adapter|gan\s+adapter|wall\s+adapter|usb[\s-]?c\s+cable|charging\s+cable)\b", re.I)),
-    ("headphones", re.compile(r"\b(headphone|headphones|earbud|earbuds|earphone|earphones|airpods|headset|wh-?1000xm\d|wf-?1000xm\d|quietcomfort)\b", re.I)),
-    ("pc", re.compile(r"\b(pcs?|desktop|mini\s*pc|gaming\s+pc|workstation|imac|mac\s+mini|mac\s+studio)\b", re.I)),
-    ("laptop", re.compile(r"\b(laptop|laptops|notebook|notebooks|macbook|mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac|ultrabook|chromebook|thinkpad|ideapad|zenbook|spectre|xps\s+1[3456])\b", re.I)),
-    ("phone", re.compile(r"\b(phone|phones|smartphone|smartphones|iphone|galaxy\s+s\d+|pixel\s+\d+|redmi|oneplus)\b", re.I)),
-    ("tablet", re.compile(r"\b(tablet|tablets|ipad)\b", re.I)),
-    ("smartwatch", re.compile(r"\b(smartwatch|apple\s+watch|galaxy\s+watch)\b", re.I)),
-    ("monitor", re.compile(r"\b(monitor|monitors)\b", re.I)),
-    ("printer", re.compile(r"\b(printer|printers)\b", re.I)),
-    ("speaker", re.compile(r"\b(speaker|speakers)\b", re.I)),
+    ("power_bank", re.compile(r"\b(power\s*banks?|powerbanks?|portable\s+(?:batter(?:y|ies)|chargers?)|external\s+batter(?:y|ies)|battery\s+packs?)\b", re.I)),
+    ("charger", re.compile(r"\b(chargers?|charging\s+adapters?|gan\s+adapters?|wall\s+adapters?|usb[\s-]?c\s+cables?|charging\s+cables?)\b", re.I)),
+    ("headphones", re.compile(r"\b(headphones?|earbuds?|earphones?|airpods|headsets?|wh-?1000xm\d|wf-?1000xm\d|quietcomfort)\b", re.I)),
+    ("pc", re.compile(r"\b(pcs?|desktops?|mini\s*pcs?|gaming\s+pcs?|workstations?|imacs?|mac\s+mini|mac\s+studio)\b", re.I)),
+    ("laptop", re.compile(r"\b(laptops?|notebooks?|macbooks?|mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+mac|ultrabooks?|chromebooks?|thinkpads?|ideapads?|zenbooks?|spectre|xps\s+1[3456])\b", re.I)),
+    ("phone", re.compile(r"\b(phones?|smartphones?|iphones?|galaxy\s+s\d+|pixel\s+\d+|redmi|oneplus)\b", re.I)),
+    ("tv", re.compile(r"\b(tvs?|televisions?|hdtvs?|bravia)\b", re.I)),
+    ("tablet", re.compile(r"\b(tablets?|ipads?)\b", re.I)),
+    ("smartwatch", re.compile(r"\b(smartwatch(?:es)?|apple\s+watch(?:es)?|galaxy\s+watch(?:es)?)\b", re.I)),
+    ("monitor", re.compile(r"\b(monitors?)\b", re.I)),
+    ("printer", re.compile(r"\b(printers?)\b", re.I)),
+    ("speaker", re.compile(r"\b(speakers?)\b", re.I)),
 )
+
+
+def _match_category(text: str) -> str | None:
+    return next((cat for cat, pattern in CATEGORY_PATTERNS if pattern.search(text)), None)
+
+
+def _extract_primary_category_and_brand(text: str) -> tuple[str | None, str | None]:
+    """Identify the primary requested device category and brand before secondary compatibility clauses."""
+    segments = [seg.strip() for seg in _CLAUSE_BOUNDARY_RE.split(text) if seg.strip()]
+    cat_seg_idx: int | None = None
+    category: str | None = None
+    for idx, seg in enumerate(segments):
+        found = _match_category(seg)
+        if found is not None:
+            cat_seg_idx = idx
+            category = found
+            break
+    if category is None:
+        category = _match_category(text)
+
+    if category is None or category in {"accessories", "charger", "power_bank"} or cat_seg_idx is None:
+        brand = next((name for name, pattern in BRAND_PATTERNS if pattern.search(text)), None)
+        return category, brand
+
+    # For primary devices (e.g. "budget TV that can cast from Apple laptop"), keep brands
+    # in the primary clause or brand-only clauses, but ignore brands tied to a different device.
+    brand_segments = list(segments[: cat_seg_idx + 1])
+    for seg in segments[cat_seg_idx + 1 :]:
+        seg_cat = _match_category(seg)
+        if seg_cat is None or seg_cat == category:
+            brand_segments.append(seg)
+    brand_text = " ".join(brand_segments)
+    brand = next((name for name, pattern in BRAND_PATTERNS if pattern.search(brand_text)), None)
+    return category, brand
 
 
 def expand_query_aliases(query: str) -> str:
@@ -65,14 +102,19 @@ def expand_query_aliases(query: str) -> str:
         expanded = f"{expanded} all-in-one aio"
     if MAC_LAPTOP_ALIAS_RE.search(low) and "macbook" not in low:
         expanded = f"{expanded} macbook"
+    if _CASTING_CUE_RE.search(low):
+        primary_cat, _ = _extract_primary_category_and_brand(expanded)
+        if primary_cat in {"tv", "monitor"}:
+            extras = [term for term in ("chromecast", "smartcast", "airplay", "screen mirroring") if term not in low]
+            if extras:
+                expanded = f"{expanded} {' '.join(extras)}"
     return expanded
 
 
 def extract_query_constraints(query: str) -> dict[str, Any]:
     """Extract comparable USD bounds and catalog identity constraints."""
     text = str(query or "")
-    category = next((cat for cat, pattern in CATEGORY_PATTERNS if pattern.search(text)), None)
-    brand = next((name for name, pattern in BRAND_PATTERNS if pattern.search(text)), None)
+    category, brand = _extract_primary_category_and_brand(text)
     lower, upper = MIN_PRICE_RE.search(text), MAX_PRICE_RE.search(text)
     interval = RANGE_RE.search(text)
 

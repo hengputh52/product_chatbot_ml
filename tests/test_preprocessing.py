@@ -231,3 +231,35 @@ def test_component_brand_and_mac_aliases_preserve_device_matches():
     assert extract_query_constraints("mac mini m2")["category"] == "pc"
     assert "windows" in expand_query_aliases("budget window laptop")
     assert extract_query_constraints("portable charger battery pack")["category"] == "power_bank"
+
+
+def test_tv_category_cleaning_and_multi_device_constraints():
+    from catalogsearch.preprocessing.clean_products import catalog_category
+
+    # Non-TV noise and TV accessories inside the raw `tv` category are reclassified cleanly
+    assert catalog_category("tv", "TV Stand for TCL Roku Smart TV, Replacement Leg Stand") == "accessories"
+    assert catalog_category("tv", "Deco TV Frames - Ornate Gold Smart Frame Compatible ONLY with Samsung The Frame TV") == "accessories"
+    assert catalog_category("tv", "Hyp Friends Television Series Men's 12 Days of Socks") == "other"
+    assert catalog_category("tv", "Moebius MMK956 1:8 Joker-1966 Batman TV Series") == "other"
+    assert catalog_category("tv", "Avanti 0.7 cu. ft. Countertop.Microwave Oven") == "other"
+    assert catalog_category("tv", "SAMSUNG 32-inch Class The Frame TV with Customizable Black Bezel") == "tv"
+    assert catalog_category("tv", "SAMSUNG 58-inch 4K Smart LED TV Bundle with Wall Mount") == "tv"
+
+    # Primary category and brand extraction handle multi-device clauses accurately
+    assert extract_query_constraints("show me budget tv")["category"] == "tv"
+    cast_tv = extract_query_constraints("show me budget TV that can cast from laptop")
+    assert cast_tv["category"] == "tv" and cast_tv["budget_oriented"] is True
+    apple_cast_tv = extract_query_constraints("show me budget TV that can cast from Apple laptop")
+    assert apple_cast_tv["category"] == "tv" and apple_cast_tv["brand"] is None
+    samsung_tv = extract_query_constraints("budget TV from Samsung")
+    assert samsung_tv["category"] == "tv" and samsung_tv["brand"] == "Samsung"
+
+    assert extract_query_constraints("laptop that can cast to TV")["category"] == "laptop"
+    assert extract_query_constraints("wireless headphones for TV watching")["category"] == "headphones"
+    assert extract_query_constraints("tv stand for 55 inch tv")["category"] == "accessories"
+    assert extract_query_constraints("monitor for my laptop")["category"] == "monitor"
+    assert extract_query_constraints("phone with headphone jack")["category"] == "phone"
+
+    # Casting alias expansion fires for display devices, not laptops
+    assert "chromecast" in expand_query_aliases("show me budget TV that can cast from laptop").lower()
+    assert "chromecast" not in expand_query_aliases("laptop that can cast to TV").lower()
