@@ -34,6 +34,16 @@ services:
         value: "7"
       - key: DRIFT_WINDOW_MAX_QUERIES
         value: "200"
+      # Low-memory retrieval settings for Render's 512 MB free tier
+      # (skips ONNX embedding & cross-encoder models so RAM stays ~200 MB with full BM25+TF-IDF hybrid).
+      - key: IR_DENSE
+        value: "0"
+      - key: IR_RERANK
+        value: "0"
+      - key: ONNX_THREADS
+        value: "1"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
       # LLM for RAG answers (Groq via its OpenAI-compatible API).
       - key: LLM_PROVIDER
         value: openai

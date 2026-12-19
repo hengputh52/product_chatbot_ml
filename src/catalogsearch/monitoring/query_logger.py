@@ -18,17 +18,14 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-from typing import Any, Callable, Iterator
-
-import pandas as pd
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from catalogsearch import config
-from catalogsearch.data_collection.label_queries import (
-    VALID_LABELS,
-    add_labeled_query,
-    load_intent_dataset,
-)
-from catalogsearch.data_collection.load_products import apply_schema
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+VALID_LABELS: frozenset[str] = frozenset(config.INTENT_LABELS)
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +204,8 @@ def ensure_monitoring_tables(
             return True
 
     def _apply(conn: Any) -> None:
+        from catalogsearch.data_collection.load_products import apply_schema
+
         apply_schema(conn, schema_path=schema_path)
 
     _run_with_pg_connection(db_url, _apply)
@@ -288,6 +287,8 @@ def log_query_event(
 
 
 def _coerce_query_logs_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    import pandas as pd
+
     if not rows:
         return pd.DataFrame(columns=list(QUERY_LOG_COLUMNS))
 
@@ -365,6 +366,8 @@ def _load_query_logs_jsonl(
     limit: int | None = None,
     since: datetime | None = None,
 ) -> pd.DataFrame:
+    import pandas as pd
+
     if not log_path.exists():
         return pd.DataFrame(columns=list(QUERY_LOG_COLUMNS))
 
@@ -479,6 +482,8 @@ def save_feedback_label(
         if csv_writer is not None:
             df = csv_writer(clean_query, clean_label)
         else:
+            from catalogsearch.data_collection.label_queries import add_labeled_query
+
             df = add_labeled_query(clean_query, clean_label, path=csv_path)
 
     return {
@@ -495,6 +500,8 @@ def load_feedback_labels(
     csv_path: Path = config.INTENT_QUERIES_PATH,
 ) -> pd.DataFrame:
     """Load saved feedback labels from PostgreSQL (if configured) or local CSV."""
+    import pandas as pd
+
     db_url = _should_use_postgres(database_url, csv_path, config.INTENT_QUERIES_PATH)
     if db_url:
         try:
@@ -533,6 +540,8 @@ def load_feedback_labels(
                 exc,
                 csv_path,
             )
+
+    from catalogsearch.data_collection.label_queries import load_intent_dataset
 
     return load_intent_dataset(csv_path)
 

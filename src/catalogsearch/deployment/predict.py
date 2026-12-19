@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 from typing import Any
 
+import joblib
 import numpy as np
 from sklearn.pipeline import Pipeline
 
 from catalogsearch import config
-from catalogsearch.data_collection.label_queries import load_intent_dataset
-from catalogsearch.training.train_classifier import (
-    build_classifier_pipeline,
-    load_latest_model,
-    save_model_artifact,
-)
+
+
+def _load_latest_model_light(models_dir: Path) -> tuple[Pipeline, dict[str, Any]]:
+    """Load the persisted classifier directly without importing pandas/training dependencies."""
+    pointer = models_dir / "latest.json"
+    if not pointer.exists():
+        raise FileNotFoundError(f"No trained model pointer found at {pointer}.")
+    metadata = json.loads(pointer.read_text(encoding="utf-8"))
+    model_path = models_dir / metadata["model_file"]
+    if not model_path.exists():
+        raise FileNotFoundError(f"Model artifact referenced by latest.json is missing: {model_path}")
+    return joblib.load(model_path), metadata
 
 
 class IntentClassifierService:
@@ -33,9 +41,16 @@ class IntentClassifierService:
         if self._model is not None:
             return self._model
         try:
-            self._model, self._metadata = load_latest_model(self.models_dir)
+            self._model, self._metadata = _load_latest_model_light(self.models_dir)
         except FileNotFoundError:
             # Bootstrap baseline model from labelled queries if none has been saved yet
+            from catalogsearch.data_collection.label_queries import load_intent_dataset
+            from catalogsearch.training.train_classifier import (
+                build_classifier_pipeline,
+                load_latest_model,
+                save_model_artifact,
+            )
+
             df = load_intent_dataset()
             pipe = build_classifier_pipeline("logistic_regression")
             pipe.fit(df["query"].astype(str), df["label"].astype(str))

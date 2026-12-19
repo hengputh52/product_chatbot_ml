@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 from functools import lru_cache
+import gc
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +31,8 @@ ONNX_MODEL = "BAAI/bge-small-en-v1.5"
 def embedding_model(name: str):
     from fastembed import TextEmbedding
 
-    return TextEmbedding(model_name=name, threads=4)
+    threads = max(1, int(os.getenv("ONNX_THREADS", "2")))
+    return TextEmbedding(model_name=name, threads=threads)
 
 
 def semantic_passage(product: dict[str, Any]) -> str:
@@ -98,10 +101,20 @@ def _build_dense_index(
 
 def _search_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return the serving view, in precisely the row order used by all three indices."""
-    return [
-        dict(record, category=catalog_category(record["category"], record["title"]))
-        for record in records if not record.get("catalog_outlier")
-    ]
+    serving: list[dict[str, Any]] = []
+    for record in records:
+        if record.get("catalog_outlier"):
+            continue
+        item = dict(record)
+        item["category"] = catalog_category(item["category"], item["title"])
+        for field in ("price", "rating"):
+            val = item.get(field)
+            if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                item[field] = None
+        if not isinstance(item.get("specs"), dict):
+            item["specs"] = {}
+        serving.append(item)
+    return serving
 
 
 def build_indices_in_memory(
@@ -208,14 +221,20 @@ def build_all_indices(
     return indices_dir
 
 
-def load_indices(indices_dir: Path = config.INDICES_DIR) -> dict[str, Any]:
+def load_indices(
+    indices_dir: Path = config.INDICES_DIR,
+    *,
+    load_dense: bool | None = None,
+) -> dict[str, Any]:
     """Load persisted TF-IDF, BM25, dense indices, and product metadata."""
+    use_dense = (os.getenv("IR_DENSE", "1") != "0") if load_dense is None else load_dense
     required = [
         indices_dir / "tfidf_index.joblib",
         indices_dir / "bm25_index.joblib",
-        indices_dir / "dense_index.joblib",
         indices_dir / "catalog_records.json",
     ]
+    if use_dense:
+        required.append(indices_dir / "dense_index.joblib")
     missing = [p for p in required if not p.exists()]
     if missing:
         raise FileNotFoundError(
@@ -225,11 +244,20 @@ def load_indices(indices_dir: Path = config.INDICES_DIR) -> dict[str, Any]:
 
     tfidf_obj = joblib.load(indices_dir / "tfidf_index.joblib")
     bm25 = joblib.load(indices_dir / "bm25_index.joblib")
-    dense_obj = joblib.load(indices_dir / "dense_index.joblib")
-    products = json.loads((indices_dir / "catalog_records.json").read_text(encoding="utf-8"))
+    if use_dense:
+        dense_obj = joblib.load(indices_dir / "dense_index.joblib")
+    else:
+        dense_obj = {"backend": "disabled", "model_name": "disabled", "embeddings": None, "svd": None}
+
+    # Stream JSON directly from file handle instead of reading the whole string into memory first
+    with (indices_dir / "catalog_records.json").open("r", encoding="utf-8") as fh:
+        raw_products = json.load(fh)
+    serving_products = _search_records(raw_products)
+    del raw_products
+    gc.collect()
 
     return {
-        "products": _search_records(products),
+        "products": serving_products,
         "tfidf_vectorizer": tfidf_obj["vectorizer"],
         "tfidf_matrix": tfidf_obj["matrix"],
         "bm25": bm25,

@@ -8,6 +8,7 @@ from collections import Counter, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import gc
 import json
 import logging
 import math
@@ -22,7 +23,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from catalogsearch import __version__, config
-from catalogsearch.data_collection.label_queries import add_labeled_query
 from catalogsearch.deployment.auth import (
     AuthTokenError,
     create_access_token,
@@ -43,7 +43,6 @@ from catalogsearch.deployment import rag as rag_mod
 from catalogsearch.deployment.rag import generate_answer
 from catalogsearch.deployment.retrieval import get_retriever
 from catalogsearch.deployment.router import route_query
-from catalogsearch.monitoring.drift import detect_drift, flag_low_confidence_queries
 from catalogsearch.monitoring.query_logger import (
     close_db_pools,
     ensure_monitoring_tables,
@@ -51,6 +50,13 @@ from catalogsearch.monitoring.query_logger import (
     save_feedback_label,
     summarize_query_logs,
 )
+
+
+def add_labeled_query(query: str, label: str):
+    """Lazy wrapper around `label_queries.add_labeled_query` so pandas isn't loaded at startup."""
+    from catalogsearch.data_collection.label_queries import add_labeled_query as _add_labeled_query
+
+    return _add_labeled_query(query, label)
 from catalogsearch.monitoring.user_store import (
     ConversationNotFoundError,
     DuplicateEmailError,
@@ -349,8 +355,19 @@ _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: CatalogCache | None = None
 
 
+def _sanitize_product_in_place(prod: dict[str, Any]) -> dict[str, Any]:
+    """Ensure price/rating/specs are JSON-safe without duplicating every dict in RAM."""
+    for field in ("price", "rating"):
+        val = prod.get(field)
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            prod[field] = None
+    if not isinstance(prod.get("specs"), dict):
+        prod["specs"] = {}
+    return prod
+
+
 def _build_catalog_cache(raw_products: list[dict[str, Any]]) -> CatalogCache:
-    sanitized = tuple(_sanitize_product(p) for p in raw_products)
+    sanitized = tuple(_sanitize_product_in_place(p) for p in raw_products)
     products_by_id: dict[str, dict[str, Any]] = {}
     counts: Counter[str] = Counter()
     min_prices: dict[str, float] = {}
@@ -746,9 +763,11 @@ async def lifespan(_app: FastAPI):
             ensure_monitoring_tables()
         except Exception as exc:
             logger.warning("Could not initialize PostgreSQL tables at startup: %s", exc)
+    gc.collect()
     try:
         yield
     finally:
+        await rag_mod.close_http_client()
         close_db_pools()
 
 
@@ -1321,13 +1340,15 @@ def create_app() -> FastAPI:
         """Return active versioned classifier metadata and loaded search index info."""
         meta = get_classifier_service().metadata
         bundle = get_retriever()._ensure_loaded()
+        dense_emb = bundle.get("dense_embeddings")
+        dense_dim = int(dense_emb.shape[1]) if dense_emb is not None else 0
         return ModelInfoResponse(
             model=meta,
             indices={
                 "products_indexed": len(bundle["products"]),
                 "tfidf_vocab_size": int(bundle["tfidf_matrix"].shape[1]),
                 "dense_backend": bundle["dense_backend"],
-                "dense_dim": int(bundle["dense_embeddings"].shape[1]),
+                "dense_dim": dense_dim,
             },
             thresholds={
                 "confidence_threshold": config.CONFIDENCE_THRESHOLD,
@@ -1341,6 +1362,8 @@ def create_app() -> FastAPI:
         _rl: None = Depends(rate_limit_analytics),
     ) -> dict[str, Any]:
         """Return operational query log summary, sliding-window drift report, and flagged queries."""
+        from catalogsearch.monitoring.drift import detect_drift, flag_low_confidence_queries
+
         logs_df = load_query_logs()
         summary = summarize_query_logs(logs_df)
         drift = detect_drift(logs_df)
