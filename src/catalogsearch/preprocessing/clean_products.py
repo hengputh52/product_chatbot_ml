@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 from catalogsearch import config
 from catalogsearch.data_collection.load_products import load_raw_products
@@ -68,7 +70,7 @@ def catalog_category(category: str, title: str) -> str:
 
 def parse_price(value: Any) -> float | None:
     """Parse numeric or currency-formatted prices into a clean float (USD) or None."""
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    if value is None or (isinstance(value, float) and (math.isnan(value) or math.isinf(value))):
         return None
     if isinstance(value, (int, float)):
         num = float(value)
@@ -185,8 +187,8 @@ def clean_product_record(record: dict[str, Any]) -> dict[str, Any]:
 
     raw_rating = record.get("rating")
     try:
-        rating = float(raw_rating) if raw_rating is not None and not pd.isna(raw_rating) else None
-        if rating is not None and not (0.0 <= rating <= 5.0):
+        rating = float(raw_rating) if raw_rating is not None else None
+        if rating is not None and (math.isnan(rating) or math.isinf(rating) or not (0.0 <= rating <= 5.0)):
             rating = None
     except (TypeError, ValueError):
         rating = None
@@ -220,6 +222,8 @@ def clean_products_dataframe(
     filter_target_categories: bool = False,
 ) -> pd.DataFrame:
     """Clean a collection of raw products and return a deduplicated DataFrame."""
+    import pandas as pd
+
     if isinstance(records, pd.DataFrame):
         raw_list = records.to_dict(orient="records")
     else:
@@ -243,6 +247,8 @@ def run_cleaning_pipeline(
     filter_target_categories: bool = False,
 ) -> pd.DataFrame:
     """Read raw products.jsonl, clean records, and save processed JSONL + CSV."""
+    import pandas as pd
+
     config.ensure_directories()
     if input_path == config.RAW_PRODUCTS_PATH and not input_path.exists() and config.RAW_PRODUCTS_CSV_PATH.exists():
         input_path = config.RAW_PRODUCTS_CSV_PATH

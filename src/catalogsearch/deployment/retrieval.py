@@ -159,7 +159,17 @@ def _minmax_normalize(scores: np.ndarray) -> np.ndarray:
 def cross_encoder():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-    return TextCrossEncoder("Xenova/ms-marco-MiniLM-L-6-v2", threads=4)
+    threads = max(1, int(os.getenv("ONNX_THREADS", "2")))
+    return TextCrossEncoder("Xenova/ms-marco-MiniLM-L-6-v2", threads=threads)
+
+
+def _dense_enabled(bundle: dict[str, Any]) -> bool:
+    """True when dense embeddings are loaded and allowed (set IR_DENSE=0 for 512 MB hosts)."""
+    if bundle.get("dense_embeddings") is None or bundle.get("dense_backend") == "disabled":
+        return False
+    if bundle.get("dense_backend") == "fastembed" and os.getenv("IR_DENSE", "1") == "0":
+        return False
+    return True
 
 
 class ProductRetriever:
@@ -228,6 +238,10 @@ class ProductRetriever:
         return np.asarray(bundle["bm25"].get_scores(tokens), dtype=np.float64)
 
     def _dense_scores(self, query: str, bundle: dict[str, Any]) -> np.ndarray:
+        if not _dense_enabled(bundle):
+            # Low-memory fallback (IR_DENSE=0): stay lexical without loading ONNX into RAM.
+            return self._tfidf_scores(query, bundle)
+
         backend = bundle.get("dense_backend", "svd")
         embeddings = bundle["dense_embeddings"]
 
@@ -277,22 +291,36 @@ class ProductRetriever:
         """Combine BM25, TF-IDF cosine, and dense scores via weighted fusion + RRF."""
         bm25_raw = self._bm25_scores(query, bundle)
         tfidf_raw = self._tfidf_scores(query, bundle)
-        dense_raw = self._dense_scores(query, bundle)
+        use_dense = _dense_enabled(bundle)
 
         bm25_norm = _minmax_normalize(bm25_raw)
         tfidf_norm = _minmax_normalize(tfidf_raw)
-        dense_norm = _minmax_normalize(dense_raw)
-        linear_blend = (
-            config.HYBRID_BM25_WEIGHT * bm25_norm
-            + config.HYBRID_TFIDF_WEIGHT * tfidf_norm
-            + config.HYBRID_DENSE_WEIGHT * dense_norm
-        )
+        if use_dense:
+            dense_raw = self._dense_scores(query, bundle)
+            dense_norm = _minmax_normalize(dense_raw)
+            linear_blend = (
+                config.HYBRID_BM25_WEIGHT * bm25_norm
+                + config.HYBRID_TFIDF_WEIGHT * tfidf_norm
+                + config.HYBRID_DENSE_WEIGHT * dense_norm
+            )
+            rrf_inputs: tuple[tuple[np.ndarray, float], ...] = (
+                (bm25_raw, 1.0),
+                (tfidf_raw, 1.0),
+                (dense_raw, 0.5),
+            )
+        else:
+            lex_total = max(config.HYBRID_BM25_WEIGHT + config.HYBRID_TFIDF_WEIGHT, 1e-9)
+            linear_blend = (
+                (config.HYBRID_BM25_WEIGHT / lex_total) * bm25_norm
+                + (config.HYBRID_TFIDF_WEIGHT / lex_total) * tfidf_norm
+            )
+            rrf_inputs = ((bm25_raw, 1.0), (tfidf_raw, 1.0))
 
         # Reciprocal Rank Fusion over top candidates for robust rank stability
         n = len(bm25_raw)
         rrf = np.zeros(n, dtype=np.float64)
         limit = min(n, 100)
-        for raw, weight in ((bm25_raw, 1.0), (tfidf_raw, 1.0), (dense_raw, 0.5)):
+        for raw, weight in rrf_inputs:
             # Equal evidence must get equal ranks, even for identical products at different prices.
             ranks = rankdata(-raw, method="average")
             selected = (ranks <= limit) & (raw > 0)

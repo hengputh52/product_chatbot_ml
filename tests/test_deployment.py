@@ -1315,3 +1315,19 @@ def test_chat_stream_done_carries_answer_aligned_products(monkeypatch):
     assert events[-1][0] == "done"
     assert [p["product_id"] for p in events[-1][1]["retrieved_products"]] == ["tv_vizio_cast"]
     assert events[-1][1]["grounded"] is True
+
+
+def test_low_memory_mode_disables_dense_onnx_cleanly(monkeypatch):
+    from catalogsearch.deployment import retrieval as ret_mod
+
+    monkeypatch.setenv("IR_DENSE", "0")
+    monkeypatch.setenv("IR_RERANK", "0")
+    monkeypatch.setattr(ret_mod, "cross_encoder", lambda: (_ for _ in ()).throw(AssertionError("cross_encoder must not load")))
+
+    retriever = _tv_and_laptop_retriever()
+    retriever._ensure_loaded()["dense_backend"] = "disabled"
+    retriever._ensure_loaded()["dense_embeddings"] = None
+
+    for method in ("hybrid", "bm25", "tfidf", "dense"):
+        hits = retriever.retrieve("show me budget tv", method=method, top_k=3)
+        assert hits and all(p["category"] == "tv" for p in hits)
