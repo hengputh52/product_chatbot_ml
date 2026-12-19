@@ -11,6 +11,7 @@ import logging
 import math
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from rapidfuzz.distance import DamerauLevenshtein
@@ -400,6 +401,68 @@ class _HttpLLMClient(BaseLLMClient):
         return self._injected_client or get_http_client()
 
 
+_GROQ_FALLBACK_MODELS: tuple[str, ...] = (
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+)
+_GROQ_NON_CHAT_MODEL_RE = re.compile(
+    r"(?:whisper|tts|orpheus|playai|guard|safeguard|embed|rerank|moderation|audio|speech|vision-preview)",
+    re.IGNORECASE,
+)
+# Process-local cache: (base_url, configured_model) -> working fallback model after a 404.
+# Only used with the real shared HTTP pool so unit tests with injected clients remain isolated.
+_MODEL_FALLBACK_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _clean_env_value(value: str) -> str:
+    cleaned = value.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _normalize_openai_base_url(base_url: str) -> str:
+    cleaned = _clean_env_value(base_url).rstrip("/")
+    if cleaned.lower().endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")].rstrip("/")
+    return cleaned
+
+
+def _is_groq_base_url(base_url: str) -> bool:
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == "api.groq.com" or host.endswith(".groq.com")
+
+
+def _extract_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+    except Exception:
+        text = (resp.text or "").strip().replace("\n", " ")
+        return text[:240]
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            msg = str(err.get("message") or "").strip()
+            code = str(err.get("code") or err.get("type") or "").strip()
+            if msg and code and code not in msg:
+                return f"{code}: {msg}"[:240]
+            if msg:
+                return msg[:240]
+        elif err:
+            return str(err).strip()[:240]
+        if payload.get("message"):
+            return str(payload["message"]).strip()[:240]
+    return ""
+
+
+def _raise_http_error(resp: httpx.Response, model: str) -> None:
+    detail = _extract_error_detail(resp)
+    reason = f"HTTP {resp.status_code} for model '{model}' at '{resp.request.url}'"
+    if detail:
+        reason = f"{reason} ({detail})"
+    raise httpx.HTTPStatusError(reason, request=resp.request, response=resp)
+
+
 class OpenAIClient(_HttpLLMClient):
     """Async OpenAI-compatible Chat Completions client via httpx (OpenAI, Groq, Gemini, etc.)."""
 
@@ -407,24 +470,109 @@ class OpenAIClient(_HttpLLMClient):
 
     def __init__(
         self,
-        api_key: str = config.OPENAI_API_KEY,
-        model: str = config.OPENAI_MODEL,
-        base_url: str = config.OPENAI_BASE_URL,
-        timeout: float = config.LLM_TIMEOUT_SECONDS,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        timeout: float | None = None,
         http_client: httpx.AsyncClient | None = None,
+        fallback_models: tuple[str, ...] | list[str] | None = None,
     ) -> None:
-        super().__init__(timeout=timeout, http_client=http_client)
-        self.api_key = api_key
-        self.model = model
-        self.base_url = base_url.rstrip("/")
+        super().__init__(
+            timeout=config.LLM_TIMEOUT_SECONDS if timeout is None else timeout,
+            http_client=http_client,
+        )
+        self.api_key = _clean_env_value(config.OPENAI_API_KEY if api_key is None else api_key)
+        self.base_url = _normalize_openai_base_url(
+            config.OPENAI_BASE_URL if base_url is None else base_url
+        )
+        raw_model = _clean_env_value(config.OPENAI_MODEL if model is None else model)
+        self.model = raw_model or (
+            _GROQ_FALLBACK_MODELS[0] if _is_groq_base_url(self.base_url) else "gpt-4o-mini"
+        )
+        raw_fallbacks = config.OPENAI_FALLBACK_MODELS if fallback_models is None else fallback_models
+        self.fallback_models = tuple(
+            cleaned for item in raw_fallbacks if (cleaned := _clean_env_value(str(item)))
+        )
 
-    def _request(self, query: str, context: str, history: list[dict[str, str]] | None, stream: bool):
+    def _candidate_models(self) -> list[str]:
+        ordered: list[str] = []
+        if self._injected_client is None:
+            cached = _MODEL_FALLBACK_CACHE.get((self.base_url, self.model))
+            if cached:
+                ordered.append(cached)
+        ordered.append(self.model)
+        ordered.extend(self.fallback_models)
+        if _is_groq_base_url(self.base_url):
+            ordered.extend(_GROQ_FALLBACK_MODELS)
+        return list(dict.fromkeys(m for m in ordered if m))
+
+    def _remember_working_model(self, working_model: str) -> None:
+        if self._injected_client is None:
+            cache_key = (self.base_url, self.model)
+            if working_model != self.model:
+                _MODEL_FALLBACK_CACHE[cache_key] = working_model
+            else:
+                _MODEL_FALLBACK_CACHE.pop(cache_key, None)
+
+    async def _discover_groq_chat_models(self, exclude: set[str]) -> list[str]:
+        """Query Groq's /models endpoint if configured/default models return 404."""
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        try:
+            resp = await self._http().get(
+                f"{self.base_url}/models",
+                headers=headers,
+                timeout=min(self.timeout, 5.0),
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json().get("data") or []
+        except Exception as exc:
+            logger.debug("Groq model discovery failed: %s", exc)
+            return []
+
+        candidates: list[str] = []
+        for item in data:
+            if not isinstance(item, dict) or item.get("active") is False:
+                continue
+            model_id = str(item.get("id") or "").strip()
+            if not model_id or model_id in exclude or _GROQ_NON_CHAT_MODEL_RE.search(model_id):
+                continue
+            candidates.append(model_id)
+
+        def _priority(mid: str) -> tuple[int, str]:
+            low = mid.lower()
+            if "gpt-oss-20b" in low:
+                return (0, mid)
+            if "gpt-oss-120b" in low:
+                return (1, mid)
+            if "llama" in low and "instant" in low:
+                return (2, mid)
+            if "llama" in low:
+                return (3, mid)
+            if "qwen" in low:
+                return (4, mid)
+            return (5, mid)
+
+        candidates.sort(key=_priority)
+        return candidates[:2]
+
+    def _request(
+        self,
+        query: str,
+        context: str,
+        history: list[dict[str, str]] | None,
+        stream: bool,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        active_model = model or self.model
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": active_model,
             "messages": _build_messages(query, context, history),
             "temperature": 0.2,
         }
+        if _is_groq_base_url(self.base_url) and active_model.lower().startswith("openai/gpt-oss-"):
+            payload["reasoning_effort"] = "low"
         if stream:
             payload["stream"] = True
         return {"url": f"{self.base_url}/chat/completions", "headers": headers, "json": payload}
@@ -435,9 +583,38 @@ class OpenAIClient(_HttpLLMClient):
         context: str,
         history: list[dict[str, str]] | None = None,
     ) -> str:
-        resp = await self._http().post(**self._request(query, context, history, stream=False), timeout=self.timeout)
-        resp.raise_for_status()
-        return str(resp.json()["choices"][0]["message"]["content"]).strip()
+        candidates = self._candidate_models()
+        tried: set[str] = set()
+        discovered = False
+        idx = 0
+        while idx < len(candidates):
+            model = candidates[idx]
+            idx += 1
+            if model in tried:
+                continue
+            tried.add(model)
+            resp = await self._http().post(
+                **self._request(query, context, history, stream=False, model=model),
+                timeout=self.timeout,
+            )
+            if resp.status_code == 404:
+                if idx >= len(candidates) and not discovered and _is_groq_base_url(self.base_url):
+                    discovered = True
+                    candidates.extend(await self._discover_groq_chat_models(exclude=tried))
+                if idx < len(candidates):
+                    logger.warning(
+                        "LLM model '%s' returned 404 (%s); retrying with fallback model '%s'.",
+                        model,
+                        _extract_error_detail(resp) or "not found",
+                        candidates[idx],
+                    )
+                    continue
+            if resp.status_code >= 400:
+                _raise_http_error(resp, model)
+            self._remember_working_model(model)
+            content = resp.json()["choices"][0]["message"].get("content") or ""
+            return str(content).strip()
+        raise RuntimeError("No LLM candidate models available")
 
     async def generate_stream(
         self,
@@ -445,23 +622,56 @@ class OpenAIClient(_HttpLLMClient):
         context: str,
         history: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
-        request = self._request(query, context, history, stream=True)
-        async with self._http().stream("POST", timeout=self.timeout, **request) as resp:
-            if resp.status_code >= 400:
-                await resp.aread()
-                resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data:"):
+        candidates = self._candidate_models()
+        tried: set[str] = set()
+        discovered = False
+        idx = 0
+        while idx < len(candidates):
+            model = candidates[idx]
+            idx += 1
+            if model in tried:
+                continue
+            tried.add(model)
+            request = self._request(query, context, history, stream=True, model=model)
+            retry_404_detail: str | None = None
+            failed_resp: httpx.Response | None = None
+            async with self._http().stream("POST", timeout=self.timeout, **request) as resp:
+                if resp.status_code == 404:
+                    await resp.aread()
+                    retry_404_detail = _extract_error_detail(resp) or "not found"
+                    failed_resp = resp
+                elif resp.status_code >= 400:
+                    await resp.aread()
+                    _raise_http_error(resp, model)
+                else:
+                    self._remember_working_model(model)
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            choices = json.loads(data).get("choices") or []
+                            delta = (choices[0].get("delta") or {}).get("content") if choices else None
+                        except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
+                            continue
+                        if delta:
+                            yield str(delta)
+                    return
+            if retry_404_detail is not None and failed_resp is not None:
+                if idx >= len(candidates) and not discovered and _is_groq_base_url(self.base_url):
+                    discovered = True
+                    candidates.extend(await self._discover_groq_chat_models(exclude=tried))
+                if idx < len(candidates):
+                    logger.warning(
+                        "LLM model '%s' returned 404 while streaming (%s); retrying with fallback model '%s'.",
+                        model,
+                        retry_404_detail,
+                        candidates[idx],
+                    )
                     continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    delta = json.loads(data)["choices"][0]["delta"].get("content")
-                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-                    continue
-                if delta:
-                    yield str(delta)
+                _raise_http_error(failed_resp, model)
 
 
 class OllamaClient(_HttpLLMClient):

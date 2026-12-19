@@ -1331,3 +1331,125 @@ def test_low_memory_mode_disables_dense_onnx_cleanly(monkeypatch):
     for method in ("hybrid", "bm25", "tfidf", "dense"):
         hits = retriever.retrieve("show me budget tv", method=method, top_k=3)
         assert hits and all(p["category"] == "tv" for p in hits)
+
+
+def test_openai_client_recovers_from_groq_retired_model_404():
+    seen_payloads: list[dict] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_payloads.append(body)
+        if body["model"] == "llama-3.1-8b-instant":
+            return httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "message": "The model `llama-3.1-8b-instant` does not exist or you do not have access to it.",
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                    }
+                },
+            )
+        assert body["model"] == "openai/gpt-oss-20b"
+        assert body.get("reasoning_effort") == "low"
+        if body.get("stream"):
+            deltas = [
+                {"role": "assistant", "reasoning": "Checking catalog options..."},
+                *({"content": c} for c in ANSWER_CHUNKS),
+            ]
+            frames = [f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas]
+            return httpx.Response(
+                200,
+                content="".join([*frames, "data: [DONE]\n\n"]).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT, "reasoning": "thinking"}}]})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(groq_handler))
+    # Also verify surrounding quotes and accidental /chat/completions suffix are sanitized
+    groq_client = OpenAIClient(
+        api_key='"gsk_test_key"',
+        model='"llama-3.1-8b-instant"',
+        base_url='"https://api.groq.com/openai/v1/chat/completions"',
+        timeout=5,
+        http_client=http_client,
+    )
+    assert groq_client.base_url == "https://api.groq.com/openai/v1"
+    assert groq_client.model == "llama-3.1-8b-instant"
+
+    retriever = _sample_retriever()
+    non_stream = asyncio.run(generate_answer(RAG_QUERY, top_k=2, retriever=retriever, llm_client=groq_client))
+    assert non_stream["provider"] == "openai" and non_stream["used_fallback"] is False
+    assert non_stream["answer"] == ANSWER_TEXT
+    assert [p["model"] for p in seen_payloads] == ["llama-3.1-8b-instant", "openai/gpt-oss-20b"]
+
+    seen_payloads.clear()
+    events = _collect(generate_answer_stream(RAG_QUERY, top_k=2, retriever=retriever, llm_client=groq_client))
+    assert [e["event"] for e in events] == ["sources", *(["token"] * len(ANSWER_CHUNKS)), "done"]
+    assert "".join(e["data"]["token"] for e in events if e["event"] == "token") == ANSWER_TEXT
+    assert events[-1]["data"]["provider"] == "openai" and events[-1]["data"]["used_fallback"] is False
+    assert [p["model"] for p in seen_payloads] == ["llama-3.1-8b-instant", "openai/gpt-oss-20b"]
+
+
+def test_openai_client_discovers_groq_models_when_static_fallbacks_404():
+    calls: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            calls.append(("GET", request.url.path, None))
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "whisper-large-v3", "active": True},
+                        {"id": "llama-guard-4-12b", "active": True},
+                        {"id": "qwen/qwen3.8-27b", "active": True},
+                        {"id": "inactive-model", "active": False},
+                    ]
+                },
+            )
+        body = json.loads(request.content)
+        calls.append(("POST", request.url.path, body["model"]))
+        if body["model"] == "qwen/qwen3.8-27b":
+            return httpx.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT}}]})
+        return httpx.Response(404, json={"error": {"message": f"Model {body['model']} not found"}})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    groq_client = OpenAIClient(
+        api_key="gsk_test",
+        model="llama-3.1-8b-instant",
+        base_url="https://api.groq.com/openai/v1",
+        timeout=5,
+        http_client=http_client,
+    )
+    answer = asyncio.run(groq_client.generate("q", "ctx"))
+    assert answer == ANSWER_TEXT
+    assert calls == [
+        ("POST", "/openai/v1/chat/completions", "llama-3.1-8b-instant"),
+        ("POST", "/openai/v1/chat/completions", "openai/gpt-oss-20b"),
+        ("POST", "/openai/v1/chat/completions", "openai/gpt-oss-120b"),
+        ("GET", "/openai/v1/models", None),
+        ("POST", "/openai/v1/chat/completions", "qwen/qwen3.8-27b"),
+    ]
+
+
+def test_openai_client_non_groq_404_includes_model_and_upstream_message(caplog):
+    def not_found(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={"error": {"code": "model_not_found", "message": "The model 'bad-model' does not exist"}},
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(not_found))
+    client = OpenAIClient(
+        api_key="k",
+        model="bad-model",
+        base_url="http://llm.test/v1",
+        timeout=5,
+        http_client=http_client,
+    )
+    with caplog.at_level("WARNING"):
+        res = asyncio.run(generate_answer(RAG_QUERY, top_k=2, retriever=_sample_retriever(), llm_client=client))
+    assert res["provider"] == "fallback" and res["used_fallback"] is True
+    assert "bad-model" in caplog.text
+    assert "model_not_found" in caplog.text
