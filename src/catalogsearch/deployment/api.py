@@ -135,6 +135,8 @@ class ChatResponse(BaseModel):
     retrieved_products: list[ProductItem]
     grounded: bool
     conversation_id: str | None = None
+    refused: bool = False
+    scope_reason: str | None = None
 
 
 class QueryResponse(BaseModel):
@@ -741,6 +743,10 @@ async def _stream_chat_events(
             done_payload["used_fallback"] = bool(out["used_fallback"])
         if "provider" in out:
             done_payload["provider"] = out["provider"]
+        if "refused" in out:
+            done_payload["refused"] = bool(out["refused"])
+        if "scope_reason" in out:
+            done_payload["scope_reason"] = out["scope_reason"]
         yield _format_sse("done", done_payload)
     except asyncio.CancelledError:
         raise
