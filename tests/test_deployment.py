@@ -1628,3 +1628,259 @@ def test_guardrails_allow_legitimate_electronics_queries_and_gate_zero_score_hit
         assert events[0][0] == "sources" and events[0][1]["retrieved_products"] == []
         assert events[-1][0] == "done" and events[-1][1]["refused"] is True
         assert events[-1][1]["retrieved_products"] == []
+
+
+def test_dynamic_product_count_for_specific_product_and_two_product_comparison():
+    records = [
+        {
+            "product_id": "mbp_14_m2_pro",
+            "title": 'MacBook Pro 14-M2 Pro chip-CPU-12core and 19core GPU-16G-1TB SSD-14" Space Grey',
+            "description": "14-inch Apple MacBook Pro with M2 Pro chip.",
+            "brand": "Apple",
+            "category": "laptop",
+            "price": 2289.0,
+            "specs": {"Battery": "70Wh up to 18 hours"},
+            "source": "test",
+        },
+        {
+            "product_id": "mbp_16_m2_pro",
+            "title": "MacBook Pro 16-M2 Pro Chip-CPU 12-core and 19Core-GPU-16GB-512GB SSD-16'' Space Grey",
+            "description": "16-inch Apple MacBook Pro with M2 Pro chip.",
+            "brand": "Apple",
+            "category": "laptop",
+            "price": 1989.0,
+            "specs": {"Battery": "100Wh up to 22 hours"},
+            "source": "test",
+        },
+        {
+            "product_id": "mbp_14_m2_max",
+            "title": 'MacBook Pro 14-M2 Max chip-CPU-12core and 30core GPU-32G-1TB SSD-14" Space Grey',
+            "description": "14-inch Apple MacBook Pro with M2 Max chip.",
+            "brand": "Apple",
+            "category": "laptop",
+            "price": 2589.0,
+            "source": "test",
+        },
+        {
+            "product_id": "ip_15_pro_max",
+            "title": "Apple iPhone 15 Pro Max, 256GB, Black Titanium - Unlocked",
+            "description": "Flagship 6.7-inch iPhone 15 Pro Max.",
+            "brand": "Apple",
+            "category": "phone",
+            "price": 999.0,
+            "source": "test",
+        },
+        {
+            "product_id": "ip_15_pro",
+            "title": "Apple iPhone 15 Pro, 256GB, Blue Titanium - Unlocked",
+            "description": "6.1-inch iPhone 15 Pro with A17 Pro chip.",
+            "brand": "Apple",
+            "category": "phone",
+            "price": 849.0,
+            "source": "test",
+        },
+        {
+            "product_id": "s23_ultra",
+            "title": "Samsung Galaxy S23 Ultra 5G, US Version, 256GB, Phantom Black",
+            "description": "Samsung flagship phone with 200MP camera and S Pen.",
+            "brand": "Samsung",
+            "category": "phone",
+            "price": 799.0,
+            "source": "test",
+        },
+    ]
+    retriever = ProductRetriever.from_products([clean_product_record(r) for r in records])
+
+    # 1. Specific single-product question (both clean and with typos) returns ONLY 1 matching product
+    single_answer = "The **MacBook Pro 16-M2 Pro** ($1,989.00) [1] has a 100Wh battery rated for up to 22 hours."
+    for q in (
+        "what is battery of macbook 16-in m2 pro",
+        "what is batery of macbok 16-in m2 pro",
+    ):
+        llm = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": single_answer}}]}))
+        res = asyncio.run(generate_answer(q, top_k=5, retriever=retriever, llm_client=llm))
+        assert [p["product_id"] for p in res["retrieved_products"]] == ["mbp_16_m2_pro"], q
+        assert res["grounded"] is True
+
+        fb = asyncio.run(generate_answer(q, top_k=5, retriever=retriever, llm_client=GroundedFallbackClient()))
+        assert [p["product_id"] for p in fb["retrieved_products"]] == ["mbp_16_m2_pro"], q
+
+    # 2. Specific 2-product comparison returns ONLY those 2 exact compared products (iPhone 15 Pro, not Pro Max)
+    compare_answer = (
+        "Comparing the two phones:\n\n"
+        "| Product | Price | Highlights |\n"
+        "|---|---|---|\n"
+        "| [1] Apple iPhone 15 Pro | $849.00 | 6.1-inch, A17 Pro |\n"
+        "| [2] Samsung Galaxy S23 Ultra 5G | $799.00 | 200MP camera, S Pen |"
+    )
+    llm_cmp = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": compare_answer}}]}))
+    cmp_res = asyncio.run(
+        generate_answer("compare iphone 15 pro vs galaxy s23 ultra", top_k=5, retriever=retriever, llm_client=llm_cmp)
+    )
+    assert [p["product_id"] for p in cmp_res["retrieved_products"]] == ["ip_15_pro", "s23_ultra"]
+    assert cmp_res["grounded"] is True
+
+    cmp_fb = asyncio.run(
+        generate_answer(
+            "compare macbook pro 16-in m2 pro vs macbook pro 14-in m2 pro",
+            top_k=5,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert [p["product_id"] for p in cmp_fb["retrieved_products"]] == ["mbp_16_m2_pro", "mbp_14_m2_pro"]
+
+
+def test_typo_correction_fixes_electronics_typos_without_corrupting_protected_words():
+    from catalogsearch.preprocessing.text_pipeline import correct_query_typos
+
+    fixed, changes = correct_query_typos("what is batery of macbok 16-in m2 pro")
+    assert fixed == "what is battery of macbook 16-in m2 pro"
+    assert changes == {"batery": "battery", "macbok": "macbook"}
+
+    assert correct_query_typos("bluetoth speker under $50")[0] == "bluetooth speaker under $50"
+    assert correct_query_typos("wireles earbdus for runing")[0] == "wireless earbuds for running"
+    assert correct_query_typos("keybord for gamng")[0] == "keyboard for gaming"
+    assert correct_query_typos("samsng galxy s23 ultr")[0] == "samsung galaxy s23 ultra"
+    assert correct_query_typos("poweer bank 20000")[0] == "power bank 20000"
+
+    # Protected non-electronic / valid English words and short incomplete stubs must never be mutated
+    for unchanged in (
+        "best table for kitchen",
+        "tell me about Nike running shoes",
+        "recommend a winter jacket",
+        "tell me a song",
+        "show me lap",
+        "pho",
+    ):
+        assert correct_query_typos(unchanged)[0] == unchanged, unchanged
+
+    # End-to-end retrieval with typos still finds the right electronics product
+    retriever = _sample_retriever()
+    hits = retriever.retrieve("wireles headphnes noise cancelng", method="hybrid", top_k=2)
+    assert hits and hits[0]["category"] == "headphones"
+
+
+def test_nonspecific_or_comparisons_retrieve_both_sides():
+    from catalogsearch.deployment.rag import split_comparison_query
+
+    assert split_comparison_query("iphone or pixel") == ["iphone", "pixel"]
+    assert split_comparison_query("macbook or windows laptop for college") == [
+        "macbook",
+        "windows laptop for college",
+    ]
+    assert split_comparison_query("tablet or 2-in-1 laptop for note taking") == [
+        "tablet",
+        "2-in-1 laptop for note taking",
+    ]
+    # Non-comparison attribute "or" phrases must NOT split
+    assert split_comparison_query("budget or cheap tv") == []
+    assert split_comparison_query("black or white headphones") == []
+
+    retriever = _tv_and_laptop_retriever()
+    # Non-specific brand comparison ("apple or dell laptop") returns both sides,
+    # then aligns strictly to whichever products the LLM actually discusses in its answer.
+    ans = (
+        "Here is how Apple and Dell compare:\n\n"
+        "| Product | Price | Highlights |\n"
+        "|---|---|---|\n"
+        "| Apple MacBook Air 13-inch M2 | $799.00 | Portable Apple laptop |\n"
+        "| Dell Latitude E7450 14in Business Laptop | $149.98 | Budget Windows laptop |"
+    )
+    llm = _mock_openai(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": ans}}]}))
+    res = asyncio.run(generate_answer("apple or dell laptop", top_k=5, retriever=retriever, llm_client=llm))
+    assert [p["product_id"] for p in res["retrieved_products"]] == ["lap_air", "lap_dell"]
+    assert res["grounded"] is True
+
+
+def test_general_comparison_gives_overview_guidance_diverse_models_and_clean_grounding():
+    records = [
+        {
+            "product_id": "ip14_blue",
+            "title": "Apple iPhone 14, 128GB, Blue - Unlocked (Renewed)",
+            "description": "Apple iPhone 14 smartphone with iOS.",
+            "brand": "Apple",
+            "category": "phone",
+            "price": 349.99,
+            "source": "test",
+        },
+        {
+            "product_id": "ip14_purple",
+            "title": "Apple iPhone 14, 128GB, Purple - Unlocked (Renewed)",
+            "description": "Apple iPhone 14 smartphone in Purple.",
+            "brand": "Apple",
+            "category": "phone",
+            "price": 349.99,
+            "source": "test",
+        },
+        {
+            "product_id": "ip15_pro",
+            "title": "Apple iPhone 15 Pro, 256GB, Black Titanium - Unlocked",
+            "description": "Flagship Apple iPhone 15 Pro smartphone.",
+            "brand": "Apple",
+            "category": "phone",
+            "price": 849.0,
+            "source": "test",
+        },
+        {
+            "product_id": "s24",
+            "title": "Samsung Galaxy S24 5G, US Version, 128GB, Onyx Black",
+            "description": "Samsung flagship Android smartphone.",
+            "brand": "Samsung",
+            "category": "phone",
+            "price": 699.99,
+            "source": "test",
+        },
+        {
+            "product_id": "a16",
+            "title": "Samsung Galaxy A16 4G Unlocked 128GB Gray",
+            "description": "Budget Samsung Android smartphone.",
+            "brand": "Samsung",
+            "category": "phone",
+            "price": 149.99,
+            "source": "test",
+        },
+    ]
+    retriever = ProductRetriever.from_products([clean_product_record(r) for r in records])
+
+    recorded: list[dict] = []
+    overview_with_examples = (
+        "### iPhone vs. Samsung Overview\n"
+        "- **Apple iPhone (iOS):** Known for tight Apple ecosystem integration and long-term updates.\n"
+        "- **Samsung (Android):** Offers broader price tiers, deeper customization, and strong AMOLED displays.\n\n"
+        "### Examples in Our Catalog\n\n"
+        "| Product | Price | Highlights |\n"
+        "|---|---|---|\n"
+        "| Apple iPhone 14, 128GB, Blue - Unlocked (Renewed) | $349.99 | Accessible iOS option |\n"
+        "| Samsung Galaxy S24 5G, US Version, 128GB | $699.99 | Flagship Android 5G |\n\n"
+        "Share specific models or a budget if you want a head-to-head comparison!"
+    )
+    llm = _mock_openai(
+        lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": overview_with_examples}}]}),
+        requests=recorded,
+    )
+    res = asyncio.run(generate_answer("compare iphone vs samsung", top_k=4, retriever=retriever, llm_client=llm))
+    user_prompt = recorded[0]["messages"][-1]["content"]
+    assert "general overview" in user_prompt.lower()
+    # Color duplicate ip14_purple was deduplicated so both iPhone 14 and iPhone 15 Pro appear as diverse Apple examples
+    assert "ip14_purple" not in user_prompt
+    assert "ip15_pro" in user_prompt
+    assert res["grounded"] is True
+    assert res["grounding"]["unsupported_products"] == []
+    assert [p["product_id"] for p in res["retrieved_products"]] == ["ip14_blue", "s24"]
+
+    # Pure overview with no specific model cited -> zero product cards attached (no false citation of iPhone 14)
+    overview_only = (
+        "### iPhone vs. Samsung Overview\n"
+        "- **iPhone:** Runs iOS with tight Apple ecosystem integration and consistent long-term updates.\n"
+        "- **Samsung:** Runs Android with choices ranging from budget phones to flagships.\n\n"
+        "Let me know your budget or specific models for tailored recommendations."
+    )
+    llm_only = _mock_openai(
+        lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": overview_only}}]})
+    )
+    res_only = asyncio.run(
+        generate_answer("compare iphone vs samsung", top_k=4, retriever=retriever, llm_client=llm_only)
+    )
+    assert res_only["retrieved_products"] == []
+    assert res_only["grounding"]["unsupported_products"] == []
