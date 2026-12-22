@@ -18,7 +18,7 @@ from sklearn.preprocessing import normalize
 
 from catalogsearch import config
 from catalogsearch.preprocessing.clean_products import BRAND_PATTERNS
-from catalogsearch.preprocessing.text_pipeline import TOKEN_RE, lexical_query_tokens
+from catalogsearch.preprocessing.text_pipeline import TOKEN_RE, correct_query_typos, lexical_query_tokens
 from catalogsearch.training.build_indices import (
     build_all_indices,
     build_indices_in_memory,
@@ -422,13 +422,15 @@ class ProductRetriever:
 
         bundle = self._ensure_loaded()
         products = bundle["products"]
-        search_query = expand_query_aliases(query)
+        typo_fixed, _ = correct_query_typos(query)
+        search_query = expand_query_aliases(typo_fixed)
 
-        constraints = extract_query_constraints(query)
+        constraints = extract_query_constraints(typo_fixed)
         corrected = self._correct_query(search_query, bundle)
         inferred = extract_query_constraints(corrected)
         for field in ("category", "brand"):
             constraints[field] = constraints[field] or inferred[field]
+        constraints["budget_oriented"] = constraints["budget_oriented"] or inferred["budget_oriented"]
         # Price expressions are filters, not product attributes to match in titles.
         ranking_query = corrected
         for pattern in (RANGE_RE, MAX_PRICE_RE, MIN_PRICE_RE):
@@ -438,7 +440,7 @@ class ProductRetriever:
             "dense": self._dense_scores, "hybrid": self._hybrid_scores,
         }[method_low]
         scores = scorer(ranking_query, bundle)
-        eligible, prices = self._eligible_products(products, query, constraints, category, min_price, max_price, brand)
+        eligible, prices = self._eligible_products(products, corrected, constraints, category, min_price, max_price, brand)
         if not (category or constraints["category"]):
             accessories = np.array([p["category"] == "accessories" for p in products])
             scores = scores - accessories * (0.2 * np.ptp(scores))

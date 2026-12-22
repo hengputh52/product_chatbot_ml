@@ -20,6 +20,8 @@ from catalogsearch.deployment.guardrails import (
     INJECTION_RESPONSE,
     NO_MATCHING_PRODUCTS_RESPONSE,
     OFF_TOPIC_RESPONSE,
+    RAG_MIN_HYBRID_SCORE,
+    RAG_MIN_RELATIVE_SCORE,
     ScopeCheck,
     _REFINEMENT_WITH_HISTORY_RE,
     check_query_scope,
@@ -33,7 +35,13 @@ from catalogsearch.deployment.retrieval import (
     extract_query_constraints,
     get_retriever,
 )
-from catalogsearch.preprocessing.text_pipeline import normalize_text, preprocess_tokens, tokenize
+from catalogsearch.preprocessing.text_pipeline import (
+    SCREEN_SIZE_RE,
+    correct_query_typos,
+    normalize_text,
+    preprocess_tokens,
+    tokenize,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +71,20 @@ SYSTEM_PROMPT = (
     "or repeat any products. "
     "Only recommend products from the context that genuinely match what the user asked for. "
     "Never recommend unrelated device categories or accessories (for example, do not recommend "
-    "TV headphones when asked for a TV, or laptops when asked for a TV). Recommend only as "
-    "many products as are truly relevant—fewer than 5 is completely fine, and recommend none "
-    "if nothing in the context fits. "
+    "TV headphones when asked for a TV, or laptops when asked for a TV). Match the number of "
+    "products in your answer to the user's question—never pad to 5 items: if the user asks a "
+    "specific question about 1 product (e.g., its battery, specs, or price), answer ONLY about "
+    "that 1 product and cite [1]; if the user compares 2 specific models, compare ONLY those 2 "
+    "products ([1] and [2]). "
+    "For general, non-specific electronics queries or broad brand/category comparisons where the "
+    "user did not name specific models (e.g., 'compare iPhone vs Samsung', 'laptop vs tablet', "
+    "'is 128GB enough for a phone?', 'how does ANC work?'), first give a clear, concise general "
+    "overview answering their question (for example, high-level strengths and tradeoffs of iPhone "
+    "vs Samsung, without inventing unverified model numbers, specs, or prices), then optionally "
+    "highlight representative matching products from the retrieved catalog context (citing [n] "
+    "and exact listed prices) and invite the user to share specific models or a budget if they "
+    "want a direct comparison. Recommend only as many catalog products as genuinely fit (fewer "
+    "than 5 is completely fine, and recommend none if nothing in the context fits). "
     "Use the Specs and Features lines to answer technical questions. If a spec or feature "
     "is marked 'not listed in catalog' or is absent, say it is not listed in the catalog; "
     "never guess it, and never invent specifications or products not in the context. "
@@ -874,7 +893,13 @@ KNOWN_BRANDS: frozenset[str] = frozenset(
     }
 )  # fmt: skip
 _PLATFORM_WORDS = frozenset(
-    {"windows", "android", "ios", "macos", "os", "chrome", "play", "store", "assistant", "pay", "music", "office"}
+    {
+        "windows", "android", "ios", "macos", "os", "chrome", "play", "store", "assistant", "pay", "music", "office",
+        "overview", "comparison", "summary", "ecosystem", "devices", "products", "options", "models", "lineup",
+        "highlights", "pros", "cons", "features", "specs", "pricing", "prices", "tradeoffs", "guide", "buying",
+        "phones", "smartphones", "laptops", "tablets", "headphones", "earbuds", "tvs", "monitors", "speakers",
+        "watches", "smartwatches", "chargers", "printers", "keyboards", "cameras", "accessories", "vs", "versus",
+    }
 )
 _UNIT_TOKEN_RE = re.compile(
     r"^\d+(?:gb|tb|mb|kb|w|kw|wh|mah|hz|khz|mhz|ghz|mm|cm|m|ft|lb|lbs|oz|db|nits?|fps|rpm|ppi|"
@@ -1006,10 +1031,16 @@ class _ProductView:
         primary_title = _PRIMARY_TITLE_SPLIT_RE.split(title, maxsplit=1)[0]
         primary_tokens = {_squash(t) for t in preprocess_tokens(primary_title, keep_intent_words=False)}
         self.brand_aliases = ({self.anchor_brand} if self.anchor_brand else set()) | (primary_tokens & KNOWN_BRANDS)
+        # Broad product-family names alone (e.g. "Apple iPhone", "Samsung Galaxy") appear in general
+        # brand overviews and should not cite a specific SKU without a model/generation/price token.
+        _broad_families = {"iphone", "ipad", "macbook", "galaxy", "pixel", "airpods"}
         self.specific_title_tokens = {
             t
             for t in self.squashed_title_tokens
-            if t != self.anchor_brand and t not in _GENERIC_TITLE_WORDS and not _is_year_token(t)
+            if t != self.anchor_brand
+            and t not in _broad_families
+            and t not in _GENERIC_TITLE_WORDS
+            and not _is_year_token(t)
         }
         self.identity_tokens = _expand_tokens(f"{title} {self.brand} {self.product_id}")
         specs = product.get("specs")
@@ -1341,7 +1372,6 @@ _LEADING_FILLER_RE = re.compile(
 )
 _CHEAPER_RE = re.compile(r"\bcheaper\b", re.IGNORECASE)
 MAX_FOLLOW_UP_WORDS = 3
-RAG_MIN_RELATIVE_SCORE = 0.50
 
 _GREETING_RE = re.compile(
     r"^\s*(?:hi|hello|hey|hiya|yo|howdy|greetings|sup|good\s+(?:morning|afternoon|evening)|what(?:'s|s|\s+is)\s+up)\b",
@@ -1470,16 +1500,183 @@ def condense_query(query: str, history: list[dict[str, str]] | None = None) -> s
     return _merge_follow_up(query, anchor)
 
 
+_OR_COMPARE_SPLIT_RE = re.compile(r"\s+or\s+", re.I)
+_TRAILING_COMPARE_SUFFIX_RE = re.compile(
+    r"(?:,?\s+(?:which(?:\s+one)?\s+is\s+better|which\s+should\s+i\s+(?:buy|get|choose|pick)))\s*$",
+    re.I,
+)
+
+
+def _arm_has_product_subject(arm: str) -> bool:
+    """True when an 'X or Y' comparison arm names a category, brand, or recognizable device."""
+    constraints = extract_query_constraints(arm)
+    if constraints["category"] or constraints["brand"]:
+        return True
+    return bool(
+        re.search(
+            r"\b(?:pixel|iphone|ipad|macbook|airpods|galaxy|windows|android|macos|ios|console|handheld|ssd|hdd|anc|oled|qled)\b",
+            arm,
+            re.I,
+        )
+    )
+
+
 def split_comparison_query(query: str) -> list[str]:
-    """Split 'compare X and/vs Y' queries into separate product sub-queries."""
-    text = str(query or "").strip().rstrip("?!.")
+    """Split 'compare X and/vs Y' or 'X or Y' product comparisons into separate sub-queries."""
+    text = _TRAILING_COMPARE_SUFFIX_RE.sub("", str(query or "").strip().rstrip("?!.")).strip()
     has_explicit_vs = bool(re.search(r"\b(?:vs\.?|versus)\b", text, re.I))
     stripped = COMPARE_PREFIX_RE.sub("", text).strip()
     has_compare_prefix = stripped != text
-    if not (has_explicit_vs or has_compare_prefix):
-        return []
-    parts = [p.strip(" ,;:-") for p in COMPARE_SPLIT_RE.split(stripped) if p.strip(" ,;:-")]
-    return parts[:3] if len(parts) >= 2 else []
+    if has_explicit_vs or has_compare_prefix:
+        parts = [p.strip(" ,;:-") for p in COMPARE_SPLIT_RE.split(stripped) if p.strip(" ,;:-")]
+        return parts[:3] if len(parts) >= 2 else []
+
+    # Support natural non-specific comparisons like "iphone or pixel", "macbook or windows laptop"
+    if _OR_COMPARE_SPLIT_RE.search(stripped):
+        parts = [p.strip(" ,;:-") for p in _OR_COMPARE_SPLIT_RE.split(stripped) if p.strip(" ,;:-")]
+        if 2 <= len(parts) <= 3 and all(_arm_has_product_subject(p) for p in parts):
+            return parts
+    return []
+
+
+_MULTI_OPTION_CUE_RE = re.compile(
+    r"\b(?:"
+    r"best|top|recommend|recommendations?|suggest|list|options?|alternatives?|choices?|"
+    r"budget|cheap|cheapest|affordable|inexpensive|"
+    r"under\s+\$?\d+|below\s+\$?\d+|less\s+than\s+\$?\d+|between\s+\$?\d+|"
+    r"which\s+(?:one|ones|laptop|phone|tv|headphones|earbuds|tablet|monitor|charger|power\s*bank|speaker|smartwatch|printer|product|model)|"
+    r"what\s+(?:laptop|phone|tv|headphones|earbuds|tablet|monitor|charger|power\s*bank|speaker|smartwatch|printer)\s+(?:is|are|should)|"
+    r"show\s+me\s+(?:some|all|any|the\s+best|budget|cheap|good)|"
+    r"good\s+(?:budget\s+)?(?:laptop|phone|tv|headphones|earbuds|tablet|monitor|charger|power\s*bank|speaker|smartwatch|printer)|"
+    r"phones|laptops|pcs|desktops|tvs|televisions|tablets|monitors|earbuds|earphones|speakers|smartwatches|chargers|powerbanks|power\s+banks|printers|keyboards"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SPECIFIC_MODEL_IDENTIFIER_RE = re.compile(
+    r"\b(?:"
+    r"macbook\s+(?:pro|air)?\s*(?:\d{2}(?:\s*-?\s*in(?:ch(?:es)?)?|\"|'')?)?\s*(?:m[1-5](?:\s+(?:pro|max|ultra))?|core\s+i[3579]|20\d{2})|"
+    r"macbook\s+(?:pro|air)\s+\d{2}(?:\s*-?\s*in(?:ch(?:es)?)?|\"|'')?|"
+    r"mac\s+(?:air|pro|m[1-5])|m[1-5](?:\s+(?:pro|max))?\s+(?:mac|air|pro)|"
+    r"iphone\s+\d{1,2}(?:\s+(?:pro(?:\s+max)?|plus|mini|se|air))?|"
+    r"ipad\s+(?:pro|air|mini)?\s*(?:m[1-5]|\d{1,2}(?:th|st|nd|rd)?\s*gen|\d{1,2}\.?\d?\s*-?\s*in)|"
+    r"airpods\s+(?:pro|max|\d)|"
+    r"galaxy\s+(?:s\d{2}|z\s*(?:fold|flip)\s*\d|a\d{2}|tab\s+[a-z]\d+|buds\s*\d*(?:\s*pro)?|watch\s*\d)(?:\s+(?:ultra|plus|pro|fe|5g))?|"
+    r"pixel\s+\d{1,2}(?:a|\s+pro(?:\s+xl)?|\s+fold)?|"
+    r"redmi\s+note\s+\d{1,2}(?:\s+(?:pro|plus|ultra))?|"
+    r"oneplus\s+(?:\d{1,2}[rt]?|nord(?:\s+\w+)?)|"
+    r"(?:thinkpad|ideapad|zenbook|vivobook|latitude|inspiron|xps|spectre|pavilion|rog|legion|omen|surface)\s+[a-z0-9-]{2,}|"
+    r"(?:wh|wf)-?\d{3,4}xm\d|qc\d{2}|quietcomfort(?:\s+(?:ultra|\d{2}))?|"
+    r"(?:vw|vu)\d{2}[a-z0-9]*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SPECIFIC_BRAND_LINE_RE = re.compile(
+    r"\b(?:"
+    r"macbook\s+(?:air|pro)|dell\s+(?:latitude|xps|inspiron)|lenovo\s+(?:thinkpad|ideapad|legion)|"
+    r"asus\s+(?:rog|zenbook|vivobook|tuf)|hp\s+(?:spectre|pavilion|omen|elitebook)|"
+    r"bose\s+quietcomfort|sony\s+wh-?1000|apple\s+airpods|samsung\s+galaxy\s+(?:s|a|z|buds|tab|watch)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_APPLE_CHIP_RE = re.compile(r"\b(m[1-5])(?:\s+(pro|max|ultra))?\b", re.IGNORECASE)
+_EXCLUSIVE_TIER_WORDS: tuple[str, ...] = ("max", "ultra", "plus", "mini", "lite", "fe")
+
+
+def _is_specific_product_query(query: str) -> bool:
+    """True when the user asks about one specific product/model rather than browsing multiple options."""
+    text = str(query or "").strip()
+    if not text or split_comparison_query(text):
+        return False
+    if _MULTI_OPTION_CUE_RE.search(text):
+        return False
+    if _SPECIFIC_MODEL_IDENTIFIER_RE.search(text):
+        return True
+    tokens = tokenize(normalize_text(text))
+    return any(_is_model_token(tok) for tok in tokens)
+
+
+def _is_specific_comparison_arm(arm: str) -> bool:
+    text = str(arm or "").strip()
+    if not text:
+        return False
+    if _SPECIFIC_MODEL_IDENTIFIER_RE.search(text) or _SPECIFIC_BRAND_LINE_RE.search(text):
+        return True
+    return any(_is_model_token(tok) for tok in tokenize(normalize_text(text)))
+
+
+def _is_specific_comparison(sub_queries: list[str]) -> bool:
+    """True when every comparison arm names a specific product/model (e.g., 'iPhone 15 Pro vs Galaxy S23 Ultra')."""
+    return len(sub_queries) >= 2 and all(_is_specific_comparison_arm(arm) for arm in sub_queries)
+
+
+def _title_matches_screen_size(title: str, size: str) -> bool:
+    low = str(title or "").lower()
+    escaped = re.escape(size)
+    return bool(
+        re.search(
+            rf"(?:\b{escaped}\s*(?:''|\"|-?inch(?:es)?\b|-?in\b|-m[1-5]\b)|\b(?:pro|air|xps|laptop|tv|monitor)\s+{escaped}\b)",
+            low,
+        )
+    )
+
+
+def _narrow_by_query_variants(
+    query: str,
+    candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Disambiguate sibling hardware variants (screen size, M-series chip, Pro vs Pro Max)."""
+    if len(candidates) <= 1:
+        return candidates
+
+    narrowed = list(candidates)
+    q_low = str(query or "").lower()
+
+    # 1. Explicit screen size (e.g., "16-in" keeps 16-inch models over 14-inch siblings)
+    size_match = SCREEN_SIZE_RE.search(q_low)
+    if size_match:
+        req_size = size_match.group(1)
+        exact_size = [c for c in narrowed if _title_matches_screen_size(c.get("title", ""), req_size)]
+        if exact_size:
+            narrowed = exact_size
+
+    # 2. Apple Silicon generation + tier (e.g., "m2 pro" keeps M2 Pro over M1 Pro or M2 Max)
+    chip_match = _APPLE_CHIP_RE.search(q_low)
+    if chip_match and len(narrowed) > 1:
+        gen = chip_match.group(1).lower()
+        tier = (chip_match.group(2) or "").lower()
+        gen_re = re.compile(rf"(?:\b|\d-){re.escape(gen)}\b", re.IGNORECASE)
+        gen_hits = [c for c in narrowed if gen_re.search(str(c.get("title") or ""))]
+        if gen_hits:
+            narrowed = gen_hits
+        if tier and len(narrowed) > 1:
+            tier_re = re.compile(rf"(?:\b|\d-){re.escape(gen)}\s+{re.escape(tier)}\b", re.IGNORECASE)
+            tier_hits = [c for c in narrowed if tier_re.search(str(c.get("title") or ""))]
+            if tier_hits:
+                narrowed = tier_hits
+
+    # 3. Prefer exact tier match when user omitted an upsell suffix (e.g., "iPhone 15 Pro" vs "Pro Max")
+    if len(narrowed) > 1:
+        q_tokens = set(tokenize(normalize_text(q_low)))
+        unrequested_tiers = [t for t in _EXCLUSIVE_TIER_WORDS if t not in q_tokens]
+        if unrequested_tiers:
+            top_score = _valid_number(narrowed[0].get("score")) or 0.0
+            exact_tier = [
+                c
+                for c in narrowed
+                if not any(
+                    re.search(rf"\b{re.escape(t)}\b", str(c.get("title") or ""), re.IGNORECASE)
+                    for t in unrequested_tiers
+                )
+                and ((_valid_number(c.get("score")) or 0.0) >= top_score * 0.70 or top_score <= 0)
+            ]
+            if exact_tier:
+                rest = [c for c in narrowed if c not in exact_tier]
+                narrowed = exact_tier + rest
+
+    return narrowed
 
 
 def _retrieve_single_arm(
@@ -1489,7 +1686,8 @@ def _retrieve_single_arm(
     inferred_cat: str | None,
     max_price: float | None,
 ) -> list[dict[str, Any]]:
-    expanded_query = expand_query_aliases(query)
+    typo_fixed, _ = correct_query_typos(query)
+    expanded_query = expand_query_aliases(typo_fixed)
     candidates = retriever.retrieve(
         query=expanded_query,
         method="hybrid",
@@ -1517,18 +1715,44 @@ def _filter_relevant_candidates(
     candidates: list[dict[str, Any]],
     *,
     min_relative_score: float = RAG_MIN_RELATIVE_SCORE,
+    min_absolute_score: float = RAG_MIN_HYBRID_SCORE,
 ) -> list[dict[str, Any]]:
-    """Drop weak trailing hits far below the top candidate instead of padding to top_k."""
+    """Keep only candidates above the empirically calibrated score floor and relative cliff."""
     if not candidates:
         return []
     top_score = _valid_number(candidates[0].get("score"))
     if top_score is None or top_score <= 0:
         return candidates
-    floor = top_score * min_relative_score
+    floor = max(min_absolute_score, top_score * min_relative_score)
+    if top_score < min_absolute_score:
+        floor = top_score * min_relative_score
     filtered = [
         item for item in candidates if (_valid_number(item.get("score")) or 0.0) >= floor
     ]
     return filtered or candidates[:1]
+
+
+_COLOR_WORDS_RE = re.compile(
+    r"\b(?:black|white|silver|grey|gray|blue|red|green|gold|pink|purple|yellow|orange|coral|"
+    r"midnight|starlight|space|graphite|phantom|onyx|titanium|ceramic|lavender|cream|mint|alpine|sierra)\b",
+    re.IGNORECASE,
+)
+
+
+def _dedupe_color_variants(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse near-identical color SKUs (e.g. iPhone 14 Blue/Purple/Midnight) for diverse general comparisons."""
+    unique: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for item in candidates:
+        title = str(item.get("title") or "").lower()
+        stripped = _COLOR_WORDS_RE.sub(" ", title)
+        key = " ".join(re.findall(r"[a-z0-9]+", stripped)[:6])
+        if key and key in seen_keys:
+            continue
+        if key:
+            seen_keys.add(key)
+        unique.append(item)
+    return unique
 
 
 def _retrieve_for_rag(
@@ -1539,22 +1763,28 @@ def _retrieve_for_rag(
 ) -> list[dict[str, Any]]:
     """Retrieve grounded products using hybrid search + inferred category/budget constraints.
 
-    Non-product conversation and incomplete fragments skip catalog retrieval; valid follow-up
-    questions are condensed with `history` so they keep the prior topic.
+    - Typo queries are corrected before constraint extraction and retrieval.
+    - Specific single-product questions narrow to 1 exact matching product.
+    - Specific N-product comparisons return 1 best match per compared arm (e.g., 2 products).
+    - Non-specific comparisons interleave diverse products from each arm.
+    - General shopping queries apply the empirically evaluated relevance floor/ratio.
     """
     if classify_chat_turn(query, history) != "product":
         return []
 
-    query = condense_query(query, history)
+    corrected_raw, _ = correct_query_typos(query)
+    query = condense_query(corrected_raw, history)
+    query, _ = correct_query_typos(query)
     constraints = extract_query_constraints(query)
     inferred_cat = constraints["category"]
     max_price = constraints["max_price"]
     budget_oriented = constraints["budget_oriented"]
 
-    # For comparison queries ("compare X and/vs Y"), retrieve each item separately and interleave
+    # For comparison queries ("compare X and/vs Y" or "X or Y"), retrieve each item separately
     sub_queries = split_comparison_query(query)
     if sub_queries:
-        per_arm_k = max(top_k, 4)
+        specific_compare = _is_specific_comparison(sub_queries)
+        per_arm_k = max(top_k, 8)
         arm_results: list[list[dict[str, Any]]] = []
         for sub_q in sub_queries:
             sub_cat = extract_query_constraints(sub_q)["category"] or inferred_cat
@@ -1565,10 +1795,18 @@ def _retrieve_for_rag(
                 inferred_cat=sub_cat,
                 max_price=max_price,
             )
-            arm_results.append(_filter_relevant_candidates(arm_hits))
+            arm_hits = _narrow_by_query_variants(sub_q, arm_hits)
+            arm_hits = _filter_relevant_candidates(arm_hits)
+            if specific_compare:
+                arm_results.append(arm_hits[:1])
+            else:
+                arm_results.append(_dedupe_color_variants(arm_hits))
+
         merged: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for rank in range(per_arm_k):
+        max_rounds = 1 if specific_compare else per_arm_k
+        target_cap = min(top_k, len(sub_queries)) if specific_compare else top_k
+        for rank in range(max_rounds):
             for hits in arm_results:
                 if rank < len(hits):
                     prod = hits[rank]
@@ -1576,12 +1814,13 @@ def _retrieve_for_rag(
                     if pid and pid not in seen_ids:
                         seen_ids.add(pid)
                         merged.append(prod)
-                        if len(merged) >= top_k:
+                        if len(merged) >= target_cap:
                             return merged
         if merged:
-            return merged[:top_k]
+            return merged[:target_cap]
 
-    candidate_k = max(top_k * 4, 20) if budget_oriented else top_k
+    specific_single = _is_specific_product_query(query)
+    candidate_k = max(top_k * 4, 20) if budget_oriented else (max(top_k, 10) if specific_single else top_k)
     candidates = _retrieve_single_arm(
         query=query,
         retriever=retriever,
@@ -1589,7 +1828,11 @@ def _retrieve_for_rag(
         inferred_cat=inferred_cat,
         max_price=max_price,
     )
+    candidates = _narrow_by_query_variants(query, candidates)
     candidates = _filter_relevant_candidates(candidates)
+
+    if specific_single and candidates:
+        return candidates[:1]
 
     # When user asks for "budget" / "cheap" / "affordable", balance relevance with affordability
     if budget_oriented and len(candidates) > 1:
@@ -1667,18 +1910,39 @@ def _prepare_rag(
             scope,
         )
     active_retriever = retriever or get_retriever()
-    condensed = condense_query(query, history)
-    used_history = condensed != query
-    products = _retrieve_for_rag(query=query, retriever=active_retriever, top_k=top_k, history=history)
+    corrected_query, _ = correct_query_typos(query)
+    condensed = condense_query(corrected_query, history)
+    used_history = condensed != corrected_query
+    sub_queries = split_comparison_query(condensed)
+    products = _retrieve_for_rag(query=corrected_query, retriever=active_retriever, top_k=top_k, history=history)
     post_scope, gated_products = gate_retrieved_products(
         condensed,
         products,
         retriever=active_retriever,
         has_history=used_history,
+        is_comparison=bool(sub_queries),
     )
     if not post_scope.allowed:
         return [], "", None, post_scope
-    return gated_products, format_product_context(gated_products), history, post_scope
+
+    formatted_ctx = format_product_context(gated_products)
+    if sub_queries and not _is_specific_comparison(sub_queries):
+        formatted_ctx = (
+            "Guidance: The user asked a general comparison without naming specific models. "
+            "First give a clear, concise general overview comparing the brands, categories, or features asked about "
+            "(without inventing specific unverified model specs or prices). Then highlight representative examples "
+            "from the catalog products below (citing [n] and exact listed prices) and invite the user to name "
+            "specific models or a budget for a tailored head-to-head comparison.\n\n"
+            f"{formatted_ctx}"
+        )
+    elif not sub_queries and not _is_specific_product_query(condensed):
+        formatted_ctx = (
+            "Guidance: This is a general electronics query without a single specific model named. "
+            "Give a helpful general overview or buying guidance first, and recommend only the catalog products "
+            "below that genuinely fit (citing [n] and exact listed prices).\n\n"
+            f"{formatted_ctx}"
+        )
+    return gated_products, formatted_ctx, history, post_scope
 
 
 def align_products_with_answer(
@@ -1778,9 +2042,10 @@ async def generate_answer(
     if scope.reason in {"prompt_injection", "off_topic", "low_relevance"}:
         return _refusal_payload(scope)
 
+    llm_query = correct_query_typos(query)[0] if scope.reason == "ok" else query
     client = llm_client or _select_llm_client()
     try:
-        answer = await client.generate(query=query, context=context, history=llm_history)
+        answer = await client.generate(query=llm_query, context=context, history=llm_history)
         if not answer.strip():
             raise ValueError("LLM returned an empty answer")
     except Exception as exc:
@@ -1790,9 +2055,9 @@ async def generate_answer(
             "LLM provider '%s' failed (%s); falling back to grounded extractive summary.", client.provider, exc
         )
         client = GroundedFallbackClient()
-        answer = await client.generate(query=query, context=context, history=llm_history)
+        answer = await client.generate(query=llm_query, context=context, history=llm_history)
 
-    aligned_products, fields = _final_fields(answer, products, query, client, scope_reason=scope.reason)
+    aligned_products, fields = _final_fields(answer, products, llm_query, client, scope_reason=scope.reason)
     return {"retrieved_products": aligned_products, **fields}
 
 
@@ -1823,10 +2088,11 @@ async def generate_answer_stream(
 
     yield {"event": "sources", "data": {"retrieved_products": products}}
 
+    llm_query = correct_query_typos(query)[0] if scope.reason == "ok" else query
     client = llm_client or _select_llm_client()
     parts: list[str] = []
     try:
-        async for chunk in client.generate_stream(query=query, context=context, history=llm_history):
+        async for chunk in client.generate_stream(query=llm_query, context=context, history=llm_history):
             parts.append(chunk)
             yield {"event": "token", "data": {"token": chunk}}
         if not "".join(parts).strip():
@@ -1843,11 +2109,11 @@ async def generate_answer_stream(
         client = GroundedFallbackClient()
         parts = []
         yield {"event": "fallback", "data": {"reason": "llm_error", "failed_provider": failed_provider}}
-        async for chunk in client.generate_stream(query=query, context=context, history=llm_history):
+        async for chunk in client.generate_stream(query=llm_query, context=context, history=llm_history):
             parts.append(chunk)
             yield {"event": "token", "data": {"token": chunk}}
 
     aligned_products, fields = _final_fields(
-        "".join(parts).strip(), products, query, client, scope_reason=scope.reason
+        "".join(parts).strip(), products, llm_query, client, scope_reason=scope.reason
     )
     yield {"event": "done", "data": {**fields, "retrieved_products": aligned_products}}
