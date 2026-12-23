@@ -45,7 +45,7 @@ _ELECTRONICS_TYPO_LEXICON: tuple[str, ...] = (
     "cheap", "running", "compare", "comparison", "ultra", "galaxy", "pixel", "quietcomfort",
     "unlocked", "refurbished", "renewed", "specs", "specifications",
     # Major electronics brands & product lines
-    "apple", "samsung", "sony", "bose", "dell", "lenovo", "asus", "acer",
+    "apple", "samsung", "sony", "bose", "jbl", "dell", "lenovo", "asus", "acer",
     "microsoft", "google", "intel", "nvidia", "gigabyte", "razer", "logitech", "corsair",
     "kingston", "sandisk", "seagate", "anker", "ugreen", "baseus", "belkin",
     "sennheiser", "skullcandy", "soundcore", "jabra", "sonos", "marshall", "beats",
@@ -76,6 +76,7 @@ _PHONETIC_TYPOS: dict[str, str] = {
     "powerbnk": "powerbank",
     "powrbank": "powerbank",
     "smartwtch": "smartwatch",
+    "airpod": "airpods",
 }
 
 # Compound two-word typos (e.g., "poweer bank" -> "power bank", "head phnes" -> "headphones").
@@ -285,8 +286,58 @@ def preprocess_text(raw: str, keep_intent_words: bool = True) -> str:
     return " ".join(preprocess_tokens(raw, keep_intent_words=keep_intent_words))
 
 
+_UNIT_SUFFIXES_NO_SPLIT: frozenset[str] = frozenset(
+    {
+        "gb", "tb", "mb", "kb", "w", "kw", "wh", "mah", "hz", "khz", "mhz", "ghz",
+        "mm", "cm", "m", "ft", "lb", "lbs", "oz", "db", "nit", "nits", "fps", "rpm",
+        "ppi", "v", "a", "ah", "mp", "nm", "k", "g", "h", "hr", "hrs", "ms", "px",
+        "p", "in", "inch", "inches", "st", "nd", "rd", "th", "gen", "core", "cores",
+    }
+)
+_FAMILY_CANONICAL_SINGULAR: dict[str, str] = {
+    "airpod": "airpods",
+    "earbud": "earbuds",
+    "headphone": "headphones",
+    "earphone": "earphones",
+    "headset": "headsets",
+    "speaker": "speakers",
+    "laptop": "laptops",
+    "smartphone": "smartphones",
+    "phone": "phones",
+    "tablet": "tablets",
+    "smartwatch": "smartwatches",
+    "charger": "chargers",
+    "monitor": "monitors",
+    "printer": "printers",
+}
+_ALPHA_NUM_SPLIT_RE = re.compile(r"([a-z]+|\d+)")
+
+
+def _compact_model_subtokens(token: str) -> list[str]:
+    """Split glued model tokens like 'tune125', '215tws', 'buds3', 'pro2', 'flip7' into searchable parts."""
+    if "-" in token or len(token) < 3:
+        return []
+    if not (any(ch.isalpha() for ch in token) and any(ch.isdigit() for ch in token)):
+        return []
+    parts = _ALPHA_NUM_SPLIT_RE.findall(token)
+    if len(parts) < 2 or len(parts) > 3:
+        return []
+    # Never split measurement quantities like '256gb', '65w', '25h', '120hz', '4k', '5g', '16in'
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] in _UNIT_SUFFIXES_NO_SPLIT:
+        return []
+    if token in {"4k", "8k", "2k", "5g", "4g", "3g", "2in1", "3in1", "4in1", "6in1"}:
+        return []
+    out: list[str] = []
+    for part in parts:
+        if part.isdigit():
+            out.append(part)
+        elif len(part) >= 2 and part not in _UNIT_SUFFIXES_NO_SPLIT:
+            out.append(part)
+    return out
+
+
 def search_tokens(raw: str) -> list[str]:
-    """Keep complete model codes and add their compact spellings for lexical search."""
+    """Keep complete model codes and add compact/split/canonical spellings for lexical search."""
     tokens = preprocess_tokens(raw, keep_intent_words=False)
     variants: list[str] = []
     for token in tokens:
@@ -296,10 +347,18 @@ def search_tokens(raw: str) -> list[str]:
             chip_split = re.fullmatch(r"(\d{2})-(m[1-5])", token)
             if chip_split:
                 variants.extend([chip_split[1], f"{chip_split[1]}in", chip_split[2]])
+            else:
+                for seg in token.split("-"):
+                    variants.extend(_compact_model_subtokens(seg))
+        else:
+            variants.extend(_compact_model_subtokens(token))
         # Adjacent generations often share the family prefix (e.g. WH-1000XM4/5/6).
         model = re.fullmatch(r"([a-z]+-\d+[a-z]+)\d+[a-z]?", token)
         if model:
             variants.append(model[1])
+        # Bridge singular/plural product-family forms (e.g. 'airpod' <-> 'airpods', 'headphone' <-> 'headphones')
+        if token in _FAMILY_CANONICAL_SINGULAR:
+            variants.append(_FAMILY_CANONICAL_SINGULAR[token])
     return tokens + variants
 
 
@@ -309,8 +368,11 @@ def lexical_query_tokens(raw: str) -> list[str]:
     # Product feeds vary in spacing, spelling and abbreviation of the same spec.
     text = re.sub(r"\b(?:usb[\s-]*(?:type[\s-]*)?c|type[\s-]c)\b", "usb-c", text)
     text = re.sub(r"\b(?:active\s+)?noise[\s-]+cancel(?:l?ing|lation)\b", "anc", text)
+    text = re.sub(r"\bair\s*pods?\b", "airpods", text)
+    text = re.sub(r"\bcell[\s-]?phones?\b|\bmobile\s+phones?\b|\bhandphones?\b", "phone", text)
+    text = re.sub(r"\bcordless\b", "wireless", text)
     text = re.sub(r"\b(\d+)\s*(?:watts?\b|w\b)", r"\1w", text)
-    text = re.sub(r"\b(\d+)\s+(mah|gb|tb|hz)\b", r"\1\2", text)
+    text = re.sub(r"\b(\d+)\s+(mah|gb|tb|hz|mp)\b", r"\1\2", text)
     # Normalize screen sizes (16-in, 16-inch, 16", 16'') so query and catalog titles share both "16" and "16in".
     text = SCREEN_SIZE_RE.sub(lambda m: f" {m.group(1)} {m.group(1)}in ", text)
     return search_tokens(text)

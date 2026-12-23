@@ -20,7 +20,13 @@ from sklearn.preprocessing import normalize
 
 from catalogsearch import config
 from catalogsearch.preprocessing.clean_products import (
-    OUTLIER_TITLE, build_search_text, catalog_category, load_clean_products,
+    OUTLIER_TITLE,
+    build_search_text,
+    catalog_category,
+    extract_structured_specs_and_features,
+    load_catalog_enrichment,
+    load_clean_products,
+    synthesize_overview,
 )
 from catalogsearch.preprocessing.text_pipeline import TOKEN_RE
 
@@ -99,8 +105,14 @@ def _build_dense_index(
     }
 
 
-def _search_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _search_records(
+    records: list[dict[str, Any]],
+    *,
+    enrich: bool = True,
+    synthesize_overviews: bool = False,
+) -> list[dict[str, Any]]:
     """Return the serving view, in precisely the row order used by all three indices."""
+    enrichment_map = load_catalog_enrichment() if enrich else {}
     serving: list[dict[str, Any]] = []
     for record in records:
         if record.get("catalog_outlier"):
@@ -113,6 +125,16 @@ def _search_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 item[field] = None
         if not isinstance(item.get("specs"), dict):
             item["specs"] = {}
+        if enrich:
+            enriched_specs, enriched_features = extract_structured_specs_and_features(item)
+            item["specs"] = enriched_specs
+            item["features"] = enriched_features
+            if synthesize_overviews:
+                override = enrichment_map.get(str(item.get("product_id") or ""))
+                if isinstance(override, dict) and override.get("overview"):
+                    item["description"] = str(override["overview"]).strip()
+                else:
+                    item["description"] = synthesize_overview(item, enriched_specs, enriched_features)
         serving.append(item)
     return serving
 
@@ -149,11 +171,14 @@ def build_indices_in_memory(
             if record[field] is not None and not math.isfinite(float(record[field])):
                 record[field] = None
 
-    products = _search_records(catalog_records)
-    if not products:
+    # Build lexical BM25/TF-IDF over raw cleaned records (no duplicated synthetic spec tokens),
+    # then enrich serving records with structured specs & features for LLM analysis, UI, and dense passages.
+    raw_serving = _search_records(catalog_records, enrich=False)
+    if not raw_serving:
         raise ValueError("Cannot index an empty consumer catalog.")
 
-    docs = [build_search_text(p) or "empty" for p in products]
+    docs = [build_search_text(p) or "empty" for p in raw_serving]
+    products = _search_records(catalog_records, enrich=True)
     tokenized_docs = [doc.split() for doc in docs]
     tfidf_vectorizer = TfidfVectorizer(
         token_pattern=TOKEN_RE.pattern,
@@ -199,6 +224,26 @@ def build_all_indices(
         products = load_clean_products(products_path, auto_clean=products_path == config.CLEAN_PRODUCTS_PATH)
     bundle = build_indices_in_memory(products, dense_backend=dense_backend)
 
+    # Persist enriched specs, features, and clean sentence-complete Overviews (~620 chars)
+    # into catalog_records.json AFTER extracting from full descriptions so Render 512 MB RAM
+    # stays low without losing any battery/chip/hardware specs!
+    enrichment_map = load_catalog_enrichment()
+    persisted_records: list[dict[str, Any]] = []
+    for rec in bundle["catalog_records"]:
+        saved = dict(rec)
+        if not saved.get("catalog_outlier"):
+            serving_cat = catalog_category(saved["category"], saved["title"])
+            probe = {**saved, "category": serving_cat}
+            enriched_specs, enriched_features = extract_structured_specs_and_features(probe)
+            saved["specs"] = enriched_specs
+            saved["features"] = enriched_features
+            override = enrichment_map.get(str(saved.get("product_id") or ""))
+            if isinstance(override, dict) and override.get("overview"):
+                saved["description"] = str(override["overview"]).strip()
+            else:
+                saved["description"] = synthesize_overview(probe, enriched_specs, enriched_features)
+        persisted_records.append(saved)
+
     indices_dir.mkdir(parents=True, exist_ok=True)
     joblib.dump(
         {"vectorizer": bundle["tfidf_vectorizer"], "matrix": bundle["tfidf_matrix"]},
@@ -215,7 +260,7 @@ def build_all_indices(
         indices_dir / "dense_index.joblib",
     )
     (indices_dir / "catalog_records.json").write_text(
-        json.dumps(bundle["catalog_records"], ensure_ascii=False),
+        json.dumps(persisted_records, ensure_ascii=False),
         encoding="utf-8",
     )
     return indices_dir
