@@ -1884,3 +1884,478 @@ def test_general_comparison_gives_overview_guidance_diverse_models_and_clean_gro
     )
     assert res_only["retrieved_products"] == []
     assert res_only["grounding"]["unsupported_products"] == []
+
+
+def test_enrichment_compact_models_comparisons_fallback_and_refusal_alignment():
+    from catalogsearch.deployment.rag import split_comparison_query
+    from catalogsearch.preprocessing.clean_products import (
+        catalog_category,
+        extract_structured_specs_and_features,
+        strip_store_boilerplate,
+    )
+    from catalogsearch.preprocessing.text_pipeline import lexical_query_tokens
+
+    # 1. Step 1: Boilerplate stripping, category fixes, and structured spec/feature enrichment
+    cleaned_desc = strip_store_boilerplate(
+        "Airpods Pro2 | If Falcon: Add 10$ | Pay by ABA, AC, Wing | Active Noise Cancellation | 30H Battery"
+    )
+    assert "ABA" not in cleaned_desc and "Falcon" not in cleaned_desc
+    assert "Active Noise Cancellation" in cleaned_desc
+
+    assert catalog_category("headphones", "JBL Go 2, Wireless Portable Bluetooth Speaker with Mic") == "speaker"
+    assert catalog_category("headphones", "MightySkins Carbon Fiber Skin for Apple Airpods Pro") == "accessories"
+    assert catalog_category("accessories", "SAMSUNG Galaxy Buds 2 True Wireless Earbuds Charging Case") == "headphones"
+
+    specs, features = extract_structured_specs_and_features(
+        {
+            "title": "JBL Live 770NC | Adaptive ANC",
+            "category": "headphones",
+            "description": "40mm drivers | True Adaptive Noise Cancelling | Bluetooth 5.3 | Up to 65 hours battery | IPX4",
+            "specs": {"Stock": "in stock", "Price (as shown)": "$159"},
+            "features": [],
+        }
+    )
+    assert specs.get("Driver Size") == "40mm"
+    assert "Noise Cancellation" in specs
+    assert specs.get("Water Resistance", "").startswith("IPX4")
+    assert specs.get("Battery Life") == "Up to 65 hours"
+    assert len(features) >= 3
+
+    # 2. Step 2: Compact model code splitting & singular/plural normalization
+    assert {"tune", "125", "tune125"} <= set(lexical_query_tokens("jbl tune125"))
+    assert {"215", "tws", "215tws"} <= set(lexical_query_tokens("JBL Tune 215TWS"))
+    assert "airpods" in lexical_query_tokens("airpod pro 2")
+
+    # 3. Step 3: Comparison splitting for "between X and Y, which..." and shared qualifier preservation
+    assert split_comparison_query("between airpod and galaxy buds , which one is better") == [
+        "airpod",
+        "galaxy buds",
+    ]
+    assert split_comparison_query(
+        "which one has better noise cancelling, sony headphone or bose headphone"
+    ) == [
+        "sony headphone noise cancelling",
+        "bose headphone noise cancelling",
+    ]
+
+    # 4. Step 6: GroundedFallbackClient parses Specs/Features/Summary (not brand-only) and includes takeaways
+    sample_records = [
+        clean_product_record(
+            {
+                "product_id": "airpods_pro2",
+                "title": "Airpods Pro2 USBC",
+                "description": "Active Noise Cancellation | Adaptive Audio | Bluetooth 5.3 | 30H Battery",
+                "brand": "Apple",
+                "category": "headphones",
+                "price": 199.0,
+                "rating": 4.8,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "buds_pro",
+                "title": "Samsung Galaxy Buds Pro Wireless Earbuds",
+                "description": "Active Noise Cancelling | 11mm driver | IPX7 Waterproof | 28H Battery",
+                "brand": "Samsung",
+                "category": "headphones",
+                "price": 139.0,
+                "rating": 4.4,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "jbl_670",
+                "title": "JBL Tune 670NC Wireless ANC Headphones",
+                "description": "Adaptive Noise Cancelling | Bluetooth 5.3 | 70H Battery",
+                "brand": "JBL",
+                "category": "headphones",
+                "price": 99.0,
+                "source": "test",
+            }
+        ),
+    ]
+    retriever = ProductRetriever.from_products(sample_records)
+    fb_res = asyncio.run(
+        generate_answer(
+            "between airpod and galaxy buds , which one is better",
+            top_k=4,
+            retriever=retriever,
+            llm_client=GroundedFallbackClient(),
+        )
+    )
+    assert fb_res["used_fallback"] is True
+    assert fb_res["provider"] == "fallback"
+    assert fb_res["grounded"] is True
+    assert {p["product_id"] for p in fb_res["retrieved_products"]} == {"airpods_pro2", "buds_pro"}
+    assert "Active Noise Cancel" in fb_res["answer"]
+    assert "Key Takeaways" in fb_res["answer"]
+
+    # 5. Step 7: Refusal without catalog citations ("I don't have information on JBL Tune 125") returns 0 products
+    refusal_reply = (
+        "I'm sorry, but I don't have information on a JBL Tune 125 in our catalog. "
+        "If you'd like help finding a waterproof JBL model that's available, let me know!"
+    )
+    llm_refuse = _mock_openai(
+        lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": refusal_reply}}]})
+    )
+    ref_res = asyncio.run(
+        generate_answer("is jbl tune 125 waterproof", top_k=5, retriever=retriever, llm_client=llm_refuse)
+    )
+    assert ref_res["retrieved_products"] == []
+    assert ref_res["refused"] is True
+
+    # 6. Step 6b: OpenAIClient retries across fallback Groq models on HTTP 429 or empty content
+    seen_models: list[str] = []
+
+    def rate_limit_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_models.append(body["model"])
+        if len(seen_models) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Recovered answer [1]."}}]})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(rate_limit_handler))
+    groq_client = OpenAIClient(
+        api_key="gsk_test",
+        model="openai/gpt-oss-20b",
+        base_url="https://api.groq.com/openai/v1",
+        timeout=5,
+        http_client=http_client,
+    )
+    recovered = asyncio.run(groq_client.generate("q", "ctx"))
+    assert recovered == "Recovered answer [1]."
+    assert seen_models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+
+
+def test_cross_category_enrichment_terminology_and_question_types():
+    from catalogsearch.deployment.rag import detect_question_type
+    from catalogsearch.deployment.retrieval import expand_query_aliases, extract_query_constraints
+    from catalogsearch.preprocessing.clean_products import extract_structured_specs_and_features
+
+    # 1. Cross-category structured enrichment (power_bank 10000mAh, charger PD20W, smartwatch, printer, phone, laptop)
+    pb_specs, pb_feats = extract_structured_specs_and_features(
+        {
+            "title": "REMAX RPP-23 10000mAh Power Bank 2.4A Dual USB Ports",
+            "category": "power_bank",
+            "description": "Slim portable external battery pack KHR 19,284 Min. order: 100",
+            "specs": {},
+            "features": [],
+        }
+    )
+    assert pb_specs.get("Capacity", "").lower() == "10000mah"
+    assert pb_feats
+
+    ch_specs, ch_feats = extract_structured_specs_and_features(
+        {
+            "title": "GOE GS-T-PD20W-1C Type-C PD20W Power Supply",
+            "category": "charger",
+            "description": "USB-C fast charging adapter",
+            "specs": {},
+            "features": [],
+        }
+    )
+    assert ch_specs.get("Output Power") == "20W"
+    assert ch_specs.get("Ports") == "USB-C"
+    assert ch_feats
+
+    sw_specs, sw_feats = extract_structured_specs_and_features(
+        {
+            "title": "Garmin Forerunner 45mm GPS Fitness Watch AMOLED 5ATM",
+            "category": "smartwatch",
+            "description": "Heart rate and SpO2 sleep tracking with 14 days battery",
+            "specs": {},
+            "features": [],
+        }
+    )
+    assert sw_specs.get("Case Size") == "45mm"
+    assert sw_specs.get("GPS") == "Built-in GPS"
+    assert "Water Resistance" in sw_specs
+    assert sw_feats
+
+    pr_specs, pr_feats = extract_structured_specs_and_features(
+        {
+            "title": "Brother HL-L2350DW Monochrome Laser Printer Duplex Wi-Fi 32ppm A4",
+            "category": "printer",
+            "description": "Compact laser printer with automatic two-sided printing",
+            "specs": {},
+            "features": [],
+        }
+    )
+    assert pr_specs.get("Printer Type") == "Laser"
+    assert pr_specs.get("Duplex Printing") == "Automatic 2-sided"
+    assert pr_specs.get("Print Speed") == "32PPM"
+    assert pr_feats
+
+    # 2. Everyday terminology synonyms & flexible price expressions across categories
+    assert extract_query_constraints("best cellphone around $500")["category"] == "phone"
+    around_c = extract_query_constraints("best cellphone around $500")
+    assert around_c["min_price"] == 350.0 and around_c["max_price"] == 650.0
+    assert extract_query_constraints("laptop $800 budget")["max_price"] == 800.0
+    assert extract_query_constraints("backup battery for travel")["category"] == "power_bank"
+    assert extract_query_constraints("power brick for laptop")["category"] == "charger"
+    assert extract_query_constraints("fitness watch for swimming")["category"] == "smartwatch"
+    assert "waterproof" in expand_query_aliases("sweatproof earbuds for rain").lower()
+    assert "anc" in expand_query_aliases("quiet headphones for airplane").lower()
+    assert "camera" in expand_query_aliases("phone for photography").lower()
+
+    # 3. All analytical question types detected cleanly (not only comparisons)
+    assert detect_question_type("between airpod and galaxy buds , which one is better") == "general_comparison"
+    assert detect_question_type("compare iphone 15 pro vs galaxy s23 ultra") == "specific_comparison"
+    assert detect_question_type("what is battery of macbook 16-in m2 pro") == "specific_spec"
+    assert detect_question_type("how does active noise cancellation work?") == "concept_explanation"
+    assert detect_question_type("can a 65w power bank charge my laptop?") == "compatibility_check"
+    assert detect_question_type("is 128gb enough for a phone?") == "compatibility_check"
+    assert detect_question_type("are bose headphones worth the price?") == "value_analysis"
+    assert detect_question_type("pros and cons of oled tv") == "value_analysis"
+    assert detect_question_type("which jbl has the best sound quality") == "attribute_ranking"
+    assert detect_question_type("which phone has the longest battery life") == "attribute_ranking"
+    assert detect_question_type("recommend a laptop for coding under $1000") == "use_case_recommendation"
+    assert detect_question_type("best smartwatch for running") == "use_case_recommendation"
+
+
+def test_airpods_comparison_family_filtering_glued_grounding_card_order_and_intent_guard():
+    from catalogsearch.deployment.rag import (
+        _QUESTION_TYPE_GUIDANCE,
+        _retrieve_for_rag,
+        align_products_with_answer,
+        analyze_grounding,
+        split_comparison_query,
+    )
+    from catalogsearch.deployment.retrieval import ProductRetriever, extract_query_constraints
+    from catalogsearch.preprocessing.clean_products import (
+        DISPLAY_SKIP_SPEC_KEY_RE,
+        clean_product_record,
+        extract_structured_specs_and_features,
+        synthesize_overview,
+    )
+
+    # 1. Natural & informal comparison splitting (no space after comma, "which one sound better", "X and Y")
+    assert split_comparison_query("airpods and galaxy buds,which one sound better") == [
+        "airpods sound",
+        "galaxy buds sound",
+    ]
+    assert split_comparison_query("airpod and galaxy buds, which one has better battery") == [
+        "airpod battery",
+        "galaxy buds battery",
+    ]
+
+    # 2. Product-family -> brand & series constraint prevents cross-brand leakage (no Boult for "airpod")
+    bat_c = extract_query_constraints("which airpod has best battery life")
+    assert bat_c["category"] == "headphones"
+    assert bat_c["brand"] == "Apple"
+    assert bat_c["product_family"] == "airpods"
+    # Multi-brand comparisons and accessories do NOT collapse onto one brand/family
+    assert extract_query_constraints("airpods vs galaxy buds")["brand"] is None
+    assert extract_query_constraints("case for airpods")["category"] == "accessories"
+    assert extract_query_constraints("case for airpods")["product_family"] is None
+
+    # 3. End-to-end retrieval, promo dedupe, score clamping, glued-model grounding & LLM-order card alignment
+    catalog = [
+        clean_product_record(
+            {
+                "product_id": "angkor_meas:25053",
+                "title": "AirPods Pro3 (OFF: 30$)",
+                "description": (
+                    "Apple AirPods Pro 3 | $289 Offer 259$ | Pay by ABA, AC, Wing | "
+                    "Powered by the Apple-designed H2 chip with world's best in-ear Active Noise Cancellation. "
+                    "IP57 dust, sweat, and water resistance. Up to 8 hrs of battery life with Active Noise Cancellation "
+                    "on a single charge and up to 10 hrs in Transparency."
+                ),
+                "brand": "Apple",
+                "category": "headphones",
+                "price": 259.0,
+                "specs": {"Stock": "in stock", "Old price": "$ 289", "Price (as shown)": "$ 259"},
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "angkor_meas:30780",
+                "title": "AirPods 5 (ANC) Wireless Charging Case",
+                "description": (
+                    "Apple AirPods 5 | Wireless Charging Case | ANC | Chip | H2 headphone chip | "
+                    "Up to 4 hours of battery life on a single charge with Active Noise Cancellation enabled. "
+                    "Up to 6 hours of battery life on a single charge with noise control off. "
+                    "Up to 20 hours of battery life with charging case."
+                ),
+                "brand": "Apple",
+                "category": "headphones",
+                "price": 199.0,
+                "specs": {"Stock": "in stock", "Price (as shown)": "$ 199"},
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "angkor_meas:28486",
+                "title": "NEW AirPods Max2 (OFF: 40$)",
+                "description": (
+                    "AirPods Max 2 | Apple H2 headphone chip | Active Noise Cancellation | "
+                    "Up to 20 hours of listening time on a single charge with Active Noise Cancellation enabled."
+                ),
+                "brand": "Apple",
+                "category": "headphones",
+                "price": 589.0,
+                "specs": {"Stock": "in stock", "Price (as shown)": "$ 589"},
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "amazon_in:boult_z20",
+                "title": "Boult Audio Airbass Z20 True Wireless, 40H Battery Life, IPX5 Earbuds",
+                "description": "Offers up to 40 hours total playtime and Zen ENC mic.",
+                "brand": "Boult",
+                "category": "headphones",
+                "price": 16.90,
+                "rating": 3.9,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "angkor_meas:27667",
+                "title": "Galaxy Buds4 Pro (Free Case)",
+                "description": "Samsung Galaxy Buds 4 Pro with Hi-Fi sound, ANC, and 24-bit/96kHz codec.",
+                "brand": "Samsung",
+                "category": "headphones",
+                "price": 249.0,
+                "source": "test",
+            }
+        ),
+        clean_product_record(
+            {
+                "product_id": "angkor_meas:28016",
+                "title": "Galaxy Buds4 Pro (Free Cases)",
+                "description": "Samsung Galaxy Buds 4 Pro with Hi-Fi sound, ANC, and 24-bit/96kHz codec.",
+                "brand": "Samsung",
+                "category": "headphones",
+                "price": 249.0,
+                "source": "test",
+            }
+        ),
+    ]
+    retriever = ProductRetriever.from_products(catalog)
+
+    # 3a. Comparison query retrieves BOTH Apple AirPods AND Samsung Galaxy Buds, and dedupes Free Case/Cases
+    cmp_hits = _retrieve_for_rag("airpods and galaxy buds,which one sound better", retriever, top_k=5)
+    cmp_brands = {p["brand"] for p in cmp_hits}
+    assert {"Apple", "Samsung"} <= cmp_brands
+    assert sum(1 for p in cmp_hits if "buds4 pro" in p["title"].lower()) == 1
+
+    # 3b. "which airpod has best battery life" ONLY retrieves Apple AirPods (zero Boult!) and scores <= 1.0
+    bat_hits = _retrieve_for_rag("which airpod has best battery life", retriever, top_k=5)
+    assert bat_hits and all(p["brand"] == "Apple" and "airpod" in p["title"].lower() for p in bat_hits)
+    assert all(0.0 <= p["score"] <= 1.0 for p in bat_hits)
+
+    # 3c. "which airpods has best anc": AirPods Pro 3 matches glued "AirPods Pro3", passes Grounded,
+    #     and becomes #1 card when the LLM recommends AirPods Pro 3 first (even with Unicode narrow spaces)
+    anc_hits = _retrieve_for_rag("which airpods has best anc", retriever, top_k=5)
+    assert all(0.0 <= p["score"] <= 1.0 for p in anc_hits)
+    anc_answer = (
+        "The **AirPods\u202fPro\u202f3** ($259.00) delivers the strongest Active Noise Cancellation in our catalog, "
+        "powered by the Apple H2 chip and IP57 acoustic seal.\n\n"
+        "| Product | Price | Key Specs |\n"
+        "| --- | --- | --- |\n"
+        "| AirPods Pro 3 | $259.00 | Apple H2 chip, in-ear ANC, up to 8h ANC |\n"
+        "| AirPods 5 (ANC) Wireless Charging Case | $199.00 | Apple H2 chip, ANC, 20h with case |\n"
+    )
+    g_anc = analyze_grounding(anc_answer, anc_hits, query="which airpods has best anc")
+    assert g_anc["grounded"] is True, g_anc
+    _, aligned_anc = align_products_with_answer(anc_answer, anc_hits, g_anc)
+    assert aligned_anc[0]["product_id"] == "angkor_meas:25053"
+    assert [p["product_id"] for p in aligned_anc] == ["angkor_meas:25053", "angkor_meas:30780"]
+
+    # 3d. "airpod" with spaced "AirPods Pro 3", "AirPods Max 2", and "5-series" passes Grounded
+    airpod_hits = _retrieve_for_rag("airpod", retriever, top_k=5)
+    airpod_answer = (
+        "Top Apple AirPods options include the **AirPods Pro 3** ($259.00), **AirPods Max 2** ($589.00), "
+        "and the 5-series **AirPods 5 (ANC) Wireless Charging Case** ($199.00)."
+    )
+    g_airpod = analyze_grounding(airpod_answer, airpod_hits, query="airpod")
+    assert g_airpod["grounded"] is True, g_airpod
+
+    # 3e. Query-intent grounding guard flags wrong-brand #1 picks (Boult answering an AirPods question)
+    wrong_brand_ans = "The **Boult Audio Airbass Z20** ($16.90) [1] has the longest 40h battery life."
+    g_wrong = analyze_grounding(
+        wrong_brand_ans,
+        [catalog[3], catalog[0]],
+        query="which airpod has best battery life",
+    )
+    assert g_wrong["grounded"] is False
+    assert g_wrong["reason"] == "query_intent_mismatch"
+
+    # 3f. Answer-First guidance check & clean Technical Specifications / Overview hygiene
+    assert "Sentence 1" in _QUESTION_TYPE_GUIDANCE["attribute_ranking"]
+    pro3_specs, pro3_feats = extract_structured_specs_and_features(catalog[0])
+    assert "Audio Chip" in pro3_specs and "H2" in pro3_specs["Audio Chip"]
+    assert "Battery Life" in pro3_specs and "8h" in pro3_specs["Battery Life"]
+    assert not any(DISPLAY_SKIP_SPEC_KEY_RE.match(k) for k in pro3_specs)
+    pro3_ov = synthesize_overview(catalog[0], pro3_specs, pro3_feats)
+    assert len(pro3_ov) >= 60 and "Pay by ABA" not in pro3_ov
+
+
+def test_systematic_category_purity_excludes_peripherals_and_stands_from_primary_devices():
+    from catalogsearch.preprocessing.clean_products import catalog_category
+
+    # Keyboards, mice, monitor stands, hubs, cooling fans, paper trays, standalone GPUs/CPUs -> accessories
+    assert catalog_category("pc", "Dell Kit - Alienware RGB Mechanical Gaming Keyboard US English - AW410K - SnP") == "accessories"
+    assert catalog_category("monitor", "Kit - Dell Dual Monitor Stand-MDS19 - SNP") == "accessories"
+    assert catalog_category("pc", "Keyboard Gaming Logitech G515 RAPID TKL Wired Low Profile Analog") == "accessories"
+    assert catalog_category("pc", "Mouse Logitech G402 Hyperion Fury Ultra Gaming (910-004070) 2Y") == "accessories"
+    assert catalog_category("pc", "Anker 332 USBC Hub (5 in 1)") == "accessories"
+    assert catalog_category("pc", "Neepho Desk Laptop Metal Standy") == "accessories"
+    assert catalog_category("pc", "Zotac GeForce RTX 5060 Low Profile") == "accessories"
+    assert catalog_category("pc", "Intel Core Ultra 7 270K Plus") == "accessories"
+    assert catalog_category("laptop", "WiWU Crystal Shield Case For Macbook") == "accessories"
+    assert catalog_category("power_bank", "Anleo Travel Case for INIU 10000mAh 45W Ultra Mini Fast Charging Power Bank") == "accessories"
+    assert catalog_category("phone", "OnePlus Cooler Fan 25W (OFF: 10$)") == "accessories"
+    assert catalog_category("printer", "500-sheet Paper Tray (CE860A) for HP CP5225DN") == "accessories"
+
+    # Cross-category primary devices rescued into their true category (not pc/tablet/headphones/charger)
+    assert catalog_category("pc", 'Gaming LED Monitor Dell 27" G2722HS FHD (1920 x 1080)') == "monitor"
+    assert catalog_category("pc", 'Curved Gaming LED Monitor Dell 23.6" S2422HG FHD (1920x1080)') == "monitor"
+    assert catalog_category("pc", 'ASUS ROG Strix G16 G614PP-RV192W Ryzen 9 8940HX-16G-512GB-RTX5070 8G') == "laptop"
+    assert catalog_category("pc", 'Dell XPS 16 9640 Touch Graphite Ultra 9 185H 32GB-1TB SSD') == "laptop"
+    assert catalog_category("pc", "Tablet Lenovo Tab M11-MediaTek Helio G88-8G-128G-Android 13") == "tablet"
+    assert catalog_category("pc", "Gaming Speaker Logitech G560 LIGHTSYNC (980-001304) 1Y") == "speaker"
+    assert catalog_category("pc", "Gaming Headset Logitech G335 Wired Gaming Headset - WHITE") == "headphones"
+    assert catalog_category("monitor", "Apple Mac Studio 2022 M1 Max") == "pc"
+    assert catalog_category("tablet", "HP Color Laserjet Pro M454dn Wired Ethernet Laser Printer for Home Office, White") == "printer"
+    assert catalog_category("charger", "ANKER Prime Power Bank (9.6K, 65W, Fusion)") == "power_bank"
+    assert catalog_category("headphones", "Smart Watch, Fitness Tracker with Heart Rate Monitor") == "smartwatch"
+
+    # Real primary devices mentioning bundled/built-in features stay in their true primary category
+    assert catalog_category("monitor", "LED Monitor Dell 24'' P2424HT Touch USB-C Hub With IPS FHD (1920x1080) 60Hz") == "monitor"
+    assert catalog_category("monitor", "Monitor Dell Pro 24 Adjustable Stand - E2425HSM With IPS FHD (1920x1080)") == "monitor"
+    assert catalog_category("pc", "Desktop Dell Tower ECT1250 Core i3-14100-8GB-SSD512GB-WIFI 6 -KB&MS DOS- (1Y)") == "pc"
+    assert catalog_category("pc", "Dell Alienware Aurora ACT1250-Core Ultra9 285K-64GB-SSD2TB-W11H-RTX 5080") == "pc"
+    assert catalog_category("tv", "SAMSUNG 75-Inch Class QLED 4K The Frame LS03B Series, Slim Fit Wall Mount Included") == "tv"
+    assert catalog_category("phone", "LG K71 Stylus (128GB,4GB) 6.8 inch FHD+,48MP Rear + 32MP Selfie,Dual SIM") == "phone"
+    assert catalog_category("smartwatch", "HUAWEI WATCH Ultimate 2 Dual-Color Fluoroelastomer Strap") == "smartwatch"
+
+    # Retrieval check: "recommend me dell pc under 500$" never returns a keyboard or monitor,
+    # and "recommend me monitor under 500$" never returns a monitor stand
+    from catalogsearch.deployment.rag import _retrieve_for_rag
+    from catalogsearch.deployment.retrieval import ProductRetriever
+    from catalogsearch.preprocessing.clean_products import clean_product_record
+
+    mini_catalog = [
+        clean_product_record({"product_id": "kb", "title": "Dell Kit - Alienware RGB Mechanical Gaming Keyboard", "brand": "Dell", "category": "pc", "price": 160.0}),
+        clean_product_record({"product_id": "mon_in_pc", "title": 'Gaming LED Monitor Dell 27" G2722HS FHD', "brand": "Dell", "category": "pc", "price": 299.0}),
+        clean_product_record({"product_id": "pc_real", "title": "NEW CUSTOM PC BUILD - OFFICE (Core i3-8GB-SSD256GB)", "brand": "Intel", "category": "pc", "price": 424.0}),
+        clean_product_record({"product_id": "stand", "title": "Kit - Dell Dual Monitor Stand-MDS19 - SNP", "brand": "Dell", "category": "monitor", "price": 195.0}),
+        clean_product_record({"product_id": "mon_real", "title": 'LED Monitor Dell 23.8" E2424HS Full HD 1080p', "brand": "Dell", "category": "monitor", "price": 150.0}),
+    ]
+    ret = ProductRetriever.from_products(mini_catalog)
+
+    pc_hits = _retrieve_for_rag("recommend me dell pc under 500$", ret, top_k=5)
+    assert [p["product_id"] for p in pc_hits] == ["pc_real"]
+
+    mon_hits = _retrieve_for_rag("recommend me monitor under 500$", ret, top_k=5)
+    assert "stand" not in {p["product_id"] for p in mon_hits}
+    assert {"mon_real", "mon_in_pc"} <= {p["product_id"] for p in mon_hits}
+
+

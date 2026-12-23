@@ -26,7 +26,13 @@ from typing import Any
 
 from rapidfuzz.distance import DamerauLevenshtein
 
-from catalogsearch.deployment.retrieval import MAX_PRICE_RE, MIN_PRICE_RE, RANGE_RE, extract_query_constraints
+from catalogsearch.deployment.retrieval import (
+    AROUND_PRICE_RE,
+    MAX_PRICE_RE,
+    MIN_PRICE_RE,
+    RANGE_RE,
+    extract_query_constraints,
+)
 from catalogsearch.preprocessing.text_pipeline import correct_query_typos, normalize_text, tokenize
 
 OFF_TOPIC_RESPONSE = (
@@ -401,7 +407,9 @@ _NO_MATCH_ANSWER_RE = re.compile(
     r"none\s+of\s+the\s+(?:provided|listed|available|given|retrieved)?\s*(?:catalog\s+)?products\s+(?:fit|match)|"
     r"no\s+(?:matching|suitable|relevant)\s+(?:catalog\s+)?products|"
     r"couldn['’]t\s+find\s+any\s+(?:matching\s+)?products|"
-    r"do\s+not\s+have\s+any\s+.+\s+in\s+(?:the|our)\s+catalog|"
+    r"do\s+not\s+have\s+(?:any\s+)?(?:information|details|specs?|data|listings?|products?)?.*\s+in\s+(?:the|our)\s+catalog|"
+    r"don['’]t\s+have\s+(?:any\s+)?(?:information|details|specs?|data|listings?|record)\s+(?:on|about|for)\b|"
+    r"(?:is|are)\s+not\s+(?:currently\s+)?(?:in|listed\s+in|available\s+in|found\s+in)\s+(?:our|the)\s+catalog\b|"
     r"(?:can['’]t|cannot|unable\s+to)\s+(?:help|assist)\s+with\s+that|"
     r"only\s+(?:assist|help|answer(?:\s+questions)?)\s+(?:with|about)\s+(?:consumer\s+)?electronics|"
     r"not\s+(?:related\s+to|about)\s+(?:consumer\s+)?electronics|"
@@ -478,7 +486,12 @@ def _only_price_and_refinement_tokens(cleaned: str) -> bool:
 
 
 def _has_price_constraint(text: str) -> bool:
-    return bool(MAX_PRICE_RE.search(text) or MIN_PRICE_RE.search(text) or RANGE_RE.search(text))
+    return bool(
+        MAX_PRICE_RE.search(text)
+        or MIN_PRICE_RE.search(text)
+        or RANGE_RE.search(text)
+        or AROUND_PRICE_RE.search(text)
+    )
 
 
 def _history_has_electronics_anchor(history: list[dict[str, str]] | None) -> bool:

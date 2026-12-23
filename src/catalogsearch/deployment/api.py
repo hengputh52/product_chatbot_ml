@@ -137,6 +137,8 @@ class ChatResponse(BaseModel):
     conversation_id: str | None = None
     refused: bool = False
     scope_reason: str | None = None
+    used_fallback: bool = False
+    provider: str | None = None
 
 
 class QueryResponse(BaseModel):
