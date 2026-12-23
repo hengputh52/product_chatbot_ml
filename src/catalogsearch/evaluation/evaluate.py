@@ -256,6 +256,47 @@ def dataset_summary(
     }
 
 
+def evaluate_chat_ml_models(
+    benchmark_path: Path = config.BENCHMARK_QUERIES_PATH,
+) -> dict[str, Any]:
+    """Evaluate Model 1 (6-class chat scope classifier) and report Model 2 (LTR reranker) metrics."""
+    from catalogsearch.deployment.ml_chat import IN_DOMAIN_CHAT_SCOPES, get_chat_scope_service, get_reranker_service
+
+    scope_svc = get_chat_scope_service()
+    rerank_svc = get_reranker_service()
+    out: dict[str, Any] = {
+        "chat_scope_available": scope_svc.available,
+        "relevance_reranker_available": rerank_svc.available,
+    }
+    if scope_svc.available:
+        items = _load_benchmark(benchmark_path)
+        queries = [item["query"] for item in items]
+        preds = scope_svc.predict_batch(queries)
+        labels = [p["label"] for p in preds]
+        confs = [float(p["confidence"]) for p in preds]
+        in_domain = sum(1 for lbl in labels if lbl in IN_DOMAIN_CHAT_SCOPES)
+        out["chat_scope"] = {
+            "model_file": scope_svc.metadata.get("model_file"),
+            "model_name": scope_svc.metadata.get("model_name"),
+            "benchmark_in_domain_recall": round(in_domain / max(len(labels), 1), 4),
+            "benchmark_mean_confidence": round(sum(confs) / max(len(confs), 1), 4),
+            "benchmark_class_breakdown": pd.Series(labels).value_counts().to_dict(),
+            "held_out_test": (scope_svc.metadata.get("metrics") or {}).get("held_out_test", {}),
+        }
+    if rerank_svc.available:
+        meta = rerank_svc.metadata
+        metrics = meta.get("metrics") or {}
+        out["relevance_reranker"] = {
+            "model_file": meta.get("model_file"),
+            "model_name": meta.get("model_name"),
+            "tau_item": meta.get("tau_item"),
+            "tau_query": meta.get("tau_query"),
+            "held_out_test": metrics.get("held_out_test", {}),
+            "full_40q_oof_comparison": metrics.get("full_40q_oof_comparison", {}),
+        }
+    return out
+
+
 def run_full_evaluation(
     report_path: Path = config.EVALUATION_REPORT_PATH,
     include_model_comparison: bool = True,
@@ -276,6 +317,7 @@ def run_full_evaluation(
         report["classifier_model_comparison"] = comparison.to_dict(orient="records")
 
     report["benchmark_classifier_metrics"] = evaluate_benchmark_intent()
+    report["chat_ml_metrics"] = evaluate_chat_ml_models()
     ir = evaluate_ir_with_significance()
     report["ir_metrics"] = ir["metrics"].to_dict(orient="records")
     report["ir_significance"] = {"metric": SIGNIFICANCE_METRIC, "pairs": ir["significance"]}

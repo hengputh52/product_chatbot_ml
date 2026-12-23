@@ -1,0 +1,160 @@
+{
+  "model_file": "relevance_reranker_gradient_boosting_20261222T164725Z.joblib",
+  "model_name": "gradient_boosting",
+  "created_at_utc": "20261222T164725Z",
+  "feature_names": [
+    "bm25_log",
+    "tfidf_cosine",
+    "hybrid_lexical_score",
+    "bm25_ratio_to_top",
+    "tfidf_ratio_to_top",
+    "title_coverage",
+    "body_token_overlap",
+    "exact_brand_match",
+    "exact_category_match",
+    "price_constraint_satisfied",
+    "spec_model_match",
+    "rating_norm"
+  ],
+  "tau_item": 0.4,
+  "tau_query": 0.31,
+  "metrics": {
+    "train_rows": 1220,
+    "qrels_rows": 1028,
+    "hard_negative_rows": 192,
+    "unique_queries": 64,
+    "model_comparison": [
+      {
+        "model": "gradient_boosting",
+        "oof_roc_auc": 0.9251,
+        "oof_pr_auc": 0.8959,
+        "oof_ndcg@5": 0.9452,
+        "oof_ece": 0.0326,
+        "test_roc_auc": 0.7689,
+        "test_pr_auc": 0.7455,
+        "test_f1": 0.5469,
+        "test_ndcg@5": 0.8555,
+        "test_p@5": 0.92,
+        "test_mrr": 0.95,
+        "test_brier": 0.2328,
+        "test_ece": 0.2155
+      },
+      {
+        "model": "random_forest",
+        "oof_roc_auc": 0.921,
+        "oof_pr_auc": 0.9087,
+        "oof_ndcg@5": 0.9124,
+        "oof_ece": 0.0512,
+        "test_roc_auc": 0.8235,
+        "test_pr_auc": 0.8021,
+        "test_f1": 0.6039,
+        "test_ndcg@5": 0.8116,
+        "test_p@5": 0.84,
+        "test_mrr": 0.9125,
+        "test_brier": 0.1987,
+        "test_ece": 0.1493
+      },
+      {
+        "model": "logistic_regression",
+        "oof_roc_auc": 0.9049,
+        "oof_pr_auc": 0.8598,
+        "oof_ndcg@5": 0.9029,
+        "oof_ece": 0.0492,
+        "test_roc_auc": 0.8099,
+        "test_pr_auc": 0.7905,
+        "test_f1": 0.6738,
+        "test_ndcg@5": 0.9164,
+        "test_p@5": 0.92,
+        "test_mrr": 1.0,
+        "test_brier": 0.186,
+        "test_ece": 0.0973
+      }
+    ],
+    "threshold_selection_oof": {
+      "oof_f1": 0.8201,
+      "oof_precision": 0.7798,
+      "oof_qrels_recall": 0.8647,
+      "oof_in_domain_query_recall": 1.0,
+      "oof_hard_negative_rejection": 0.7778,
+      "oof_optimal_plateau": [
+        0.23,
+        0.39
+      ],
+      "oof_pos_min_max_prob": 0.507,
+      "oof_neg_max_max_prob": 0.7852
+    },
+    "held_out_test": {
+      "n_test_rows": 337,
+      "n_test_qrels_queries": 10,
+      "n_test_hard_negative_queries": 6,
+      "roc_auc": 0.7689,
+      "pr_auc": 0.7455,
+      "f1_at_tau_item": 0.6097,
+      "precision_at_tau_item": 0.6949,
+      "recall_at_tau_item": 0.543,
+      "brier_score": 0.2328,
+      "ece": 0.2155,
+      "in_domain_query_recall_at_tau_query": 1.0,
+      "hard_negative_rejection_at_tau_query": 0.3333,
+      "ranking_baseline_lexical": {
+        "MAP": 0.7043,
+        "MRR": 0.7528,
+        "P@5": 0.6,
+        "R@5": 0.2687,
+        "nDCG@5": 0.5933,
+        "P@10": 0.54,
+        "R@10": 0.4002,
+        "nDCG@10": 0.5875
+      },
+      "ranking_ml_reranker": {
+        "MAP": 0.893,
+        "MRR": 0.95,
+        "P@5": 0.92,
+        "R@5": 0.3631,
+        "nDCG@5": 0.8555,
+        "P@10": 0.79,
+        "R@10": 0.5488,
+        "nDCG@10": 0.8056
+      }
+    },
+    "full_40q_oof_comparison": {
+      "baseline_lexical": {
+        "MAP": 0.7243,
+        "MRR": 0.7947,
+        "P@5": 0.675,
+        "R@5": 0.3157,
+        "nDCG@5": 0.6789,
+        "P@10": 0.615,
+        "R@10": 0.5192,
+        "nDCG@10": 0.6807
+      },
+      "ml_reranker_oof": {
+        "MAP": 0.9413,
+        "MRR": 0.975,
+        "P@5": 0.91,
+        "R@5": 0.4378,
+        "nDCG@5": 0.9204,
+        "P@10": 0.835,
+        "R@10": 0.7079,
+        "nDCG@10": 0.9183
+      },
+      "oof_roc_auc": 0.8896,
+      "oof_pr_auc": 0.8523,
+      "oof_ece": 0.073
+    },
+    "feature_importances": {
+      "bm25_log": 0.0,
+      "tfidf_cosine": 0.0001,
+      "hybrid_lexical_score": 0.0,
+      "bm25_ratio_to_top": 0.0,
+      "tfidf_ratio_to_top": 0.0,
+      "title_coverage": 0.0128,
+      "body_token_overlap": 0.1834,
+      "exact_brand_match": 0.0,
+      "exact_category_match": 0.7612,
+      "price_constraint_satisfied": 0.0,
+      "spec_model_match": 0.0017,
+      "rating_norm": 0.0408
+    }
+  }
+}

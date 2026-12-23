@@ -38,6 +38,7 @@ from catalogsearch.deployment.auth import (
     require_admin_access,
     verify_password,
 )
+from catalogsearch.deployment.ml_chat import get_chat_scope_service, get_reranker_service
 from catalogsearch.deployment.predict import classify_intent, get_classifier_service
 from catalogsearch.deployment import rag as rag_mod
 from catalogsearch.deployment.rag import generate_answer
@@ -91,6 +92,7 @@ class ProductItem(BaseModel):
     image_url: str = ""
     source_url: str = ""
     score: float | None = None
+    ml_relevance_score: float | None = None
     retrieval_method: str | None = None
 
 
@@ -137,6 +139,7 @@ class ChatResponse(BaseModel):
     conversation_id: str | None = None
     refused: bool = False
     scope_reason: str | None = None
+    ml_scope: dict[str, Any] | None = None
 
 
 class QueryResponse(BaseModel):
@@ -201,6 +204,8 @@ class ModelInfoResponse(BaseModel):
     model: dict[str, Any]
     indices: dict[str, Any]
     thresholds: dict[str, float]
+    chat_scope_model: dict[str, Any] | None = None
+    relevance_reranker: dict[str, Any] | None = None
 
 
 class FeedbackRequest(BaseModel):
@@ -747,6 +752,8 @@ async def _stream_chat_events(
             done_payload["refused"] = bool(out["refused"])
         if "scope_reason" in out:
             done_payload["scope_reason"] = out["scope_reason"]
+        if "ml_scope" in out and out["ml_scope"] is not None:
+            done_payload["ml_scope"] = out["ml_scope"]
         yield _format_sse("done", done_payload)
     except asyncio.CancelledError:
         raise
@@ -760,8 +767,10 @@ async def _stream_chat_events(
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Preload ML classifier, search indices, catalog cache, and DB schema once at startup."""
+    """Preload ML classifiers, LTR reranker, search indices, catalog cache, and DB schema once at startup."""
     get_classifier_service()._ensure_loaded()
+    get_chat_scope_service()._ensure_loaded()
+    get_reranker_service()._ensure_loaded()
     get_retriever()._ensure_loaded()
     _get_catalog_cache()
     if (config.DATABASE_URL or "").strip():
@@ -1343,11 +1352,20 @@ def create_app() -> FastAPI:
 
     @v1.get("/model/info", response_model=ModelInfoResponse, tags=["ml"])
     def v1_model_info() -> ModelInfoResponse:
-        """Return active versioned classifier metadata and loaded search index info."""
+        """Return active versioned classifier, chatbot ML models, and search index metadata."""
         meta = get_classifier_service().metadata
+        scope_svc = get_chat_scope_service()
+        rerank_svc = get_reranker_service()
         bundle = get_retriever()._ensure_loaded()
         dense_emb = bundle.get("dense_embeddings")
         dense_dim = int(dense_emb.shape[1]) if dense_emb is not None else 0
+        thresholds: dict[str, float] = {
+            "confidence_threshold": config.CONFIDENCE_THRESHOLD,
+            "low_confidence_threshold": config.LOW_CONFIDENCE_THRESHOLD,
+            "chat_scope_confidence_threshold": scope_svc.confidence_threshold,
+            "reranker_tau_item": rerank_svc.tau_item,
+            "reranker_tau_query": rerank_svc.tau_query,
+        }
         return ModelInfoResponse(
             model=meta,
             indices={
@@ -1356,10 +1374,9 @@ def create_app() -> FastAPI:
                 "dense_backend": bundle["dense_backend"],
                 "dense_dim": dense_dim,
             },
-            thresholds={
-                "confidence_threshold": config.CONFIDENCE_THRESHOLD,
-                "low_confidence_threshold": config.LOW_CONFIDENCE_THRESHOLD,
-            },
+            thresholds=thresholds,
+            chat_scope_model=scope_svc.metadata if scope_svc.available else None,
+            relevance_reranker=rerank_svc.metadata if rerank_svc.available else None,
         )
 
     @v1.get("/analytics", tags=["monitoring"])

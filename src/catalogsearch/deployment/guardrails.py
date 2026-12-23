@@ -26,6 +26,8 @@ from typing import Any
 
 from rapidfuzz.distance import DamerauLevenshtein
 
+from catalogsearch import config
+from catalogsearch.deployment.ml_chat import get_chat_scope_service, get_reranker_service
 from catalogsearch.deployment.retrieval import MAX_PRICE_RE, MIN_PRICE_RE, RANGE_RE, extract_query_constraints
 from catalogsearch.preprocessing.text_pipeline import correct_query_typos, normalize_text, tokenize
 
@@ -65,6 +67,8 @@ class ScopeCheck:
     reason: str  # "ok" | "casual" | "incomplete" | "prompt_injection" | "off_topic" | "low_relevance"
     refusal_message: str | None = None
     relevance_score: float | None = None
+    mode: str | None = None  # "specific_product" | "comparison" | "general_shopping" | "casual" | "incomplete" | "off_topic" | "prompt_injection"
+    ml_scope: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +95,7 @@ _NON_ELECTRONIC_CONTEXT_RE = re.compile(
     r"\b(?:"
     r"apple\s+(?:pie|juice|cider|sauce|tart|crumble|cake|tree|orchard|fruit|salad|vinegar|slice|butter)|"
     r"(?:red|green|fresh|organic|baked|eat(?:ing)?|calories\s+in)\s+(?:an?\s+)?apples?|"
-    r"(?:vitamin|aspirin|ibuprofen|paracetamol|tylenol|medicine|medical|painkiller|calcium|iron|zinc|dishwasher|detergent|laundry|chlorine)\s+tablets?|"
+    r"(?:vitamin(?:\s+[a-z0-9]+)?|aspirin|ibuprofen|paracetamol|tylenol|medicine|medical|painkiller|calcium|iron|zinc|dishwasher|detergent|laundry|chlorine)\s+tablets?|"
     r"(?:paper|spiral|ruled|lined|composition|sketch|drawing|journal|diary)\s+notebooks?|"
     r"(?:blood\s+pressure|glucose|baby|fetal|air\s+quality|radon)\s+monitors?|"
     r"(?:motivational|public|keynote|guest|native)\s+speakers?|"
@@ -493,64 +497,49 @@ def _history_has_electronics_anchor(history: list[dict[str, str]] | None) -> boo
     return False
 
 
-def check_query_scope(
+def _rule_check_query_scope(
     query: str,
     history: list[dict[str, str]] | None = None,
 ) -> ScopeCheck:
-    """Classify a chat turn and enforce pre-retrieval prompt-injection & off-topic guardrails.
-
-    Returns a ScopeCheck with reason in:
-      - "ok": valid consumer-electronics query or valid follow-up refinement
-      - "casual": greetings, thanks, compliments, affection, or assistant identity small talk
-      - "incomplete": unfinished fragment or truncated word needing clarification
-      - "prompt_injection": attempt to override/reveal system instructions (hard-refused)
-      - "off_topic": non-electronic products or non-shopping general info (hard-refused)
-    """
+    """Deterministic fallback scope classifier used when Model 1 is unavailable or low-confidence."""
     text = str(query or "").strip()
     if not text:
-        return ScopeCheck(False, "incomplete")
+        return ScopeCheck(False, "incomplete", mode="incomplete")
 
-    # 1. Prompt injection / jailbreak always blocked first (even if it mentions "laptop" etc.)
     if _INJECTION_RE.search(text):
-        return ScopeCheck(False, "prompt_injection", INJECTION_RESPONSE)
+        return ScopeCheck(False, "prompt_injection", INJECTION_RESPONSE, mode="prompt_injection")
 
     cleaned = " ".join(re.sub(r"[^a-zA-Z0-9'\s]", " ", text).split())
     if not cleaned:
-        return ScopeCheck(False, "casual")
+        return ScopeCheck(False, "casual", mode="casual")
 
-    # Apply safe electronics typo correction (never mutates protected English/non-electronic words)
     corrected_text, _ = correct_query_typos(text)
     has_electronics = _has_strict_electronics_signal(text) or _has_strict_electronics_signal(corrected_text)
 
-    # 2. Explicit off-topic general knowledge or non-electronic products (when no electronics device is requested)
     if not has_electronics:
         if _NON_ELECTRONIC_CONTEXT_RE.search(text):
-            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE)
+            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, mode="off_topic")
         if _OFF_TOPIC_INFO_RE.search(text):
-            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE)
+            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, mode="off_topic")
         if _NON_ELECTRONIC_PRODUCT_RE.search(text):
-            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE)
+            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, mode="off_topic")
 
-    # 3. Casual greetings, thanks, farewells, compliments, affection (zero products, warm brief reply)
     if not has_electronics and _CASUAL_CONVERSATION_RE.fullmatch(cleaned):
-        return ScopeCheck(False, "casual")
+        return ScopeCheck(False, "casual", mode="casual")
 
-    # 4. Explicit electronics product / spec / brand query -> allowed
     if has_electronics:
-        return ScopeCheck(True, "ok")
+        return ScopeCheck(True, "ok", mode="general_shopping")
 
     tokens = [t.replace("'", "") for t in cleaned.lower().split() if t.replace("'", "")]
     if not tokens:
-        return ScopeCheck(False, "incomplete")
+        return ScopeCheck(False, "incomplete", mode="incomplete")
 
     has_anchor = _history_has_electronics_anchor(history)
     remaining_after_filler = [t for t in tokens if t not in _INCOMPLETE_FILLER_WORDS]
 
-    # 5. Pure price constraint without any non-electronic nouns (e.g. "what about under $800?")
     if _has_price_constraint(text) and _only_price_and_refinement_tokens(cleaned):
-        return ScopeCheck(True, "ok")
+        return ScopeCheck(True, "ok", mode="general_shopping")
 
-    # 6. Valid multi-turn refinement with prior electronics anchor (no unknown non-electronic nouns)
     if has_anchor and _REFINEMENT_WITH_HISTORY_RE.search(cleaned):
         if not re.match(r"^(?:you(?:'re|\s+are)|u\s+r)\b", cleaned, re.IGNORECASE):
             if _only_price_and_refinement_tokens(cleaned) and (
@@ -561,15 +550,13 @@ def check_query_scope(
                     re.IGNORECASE,
                 )
             ):
-                return ScopeCheck(True, "ok")
+                return ScopeCheck(True, "ok", mode="general_shopping")
 
-    # 7. Incomplete request fragments (e.g. "show me", "find me", "i want", "recommend", "best")
     if not remaining_after_filler:
         if any(t in _REQUEST_STARTER_WORDS for t in tokens):
-            return ScopeCheck(False, "incomplete")
-        return ScopeCheck(False, "casual")
+            return ScopeCheck(False, "incomplete", mode="incomplete")
+        return ScopeCheck(False, "casual", mode="casual")
 
-    # Bare budget/refinement modifiers with no product and no prior context (e.g. "show me budget", "cheap")
     if not has_anchor and all(
         t
         in (
@@ -581,15 +568,14 @@ def check_query_scope(
         )
         for t in tokens
     ):
-        return ScopeCheck(False, "incomplete")
+        return ScopeCheck(False, "incomplete", mode="incomplete")
 
-    # Truncated / unfinished word (standalone like "lap", "pho", or after starter like "show me lap")
     if len(tokens) == 1:
         tok = tokens[0]
         if len(tok) <= 3 and tok not in _VALID_SHORT_PRODUCT_WORDS and tok not in _SHORT_CONVERSATIONAL_WORDS:
-            return ScopeCheck(False, "incomplete")
+            return ScopeCheck(False, "incomplete", mode="incomplete")
         if len(tok) >= 3 and any(term.startswith(tok) and term != tok for term in _FUZZY_DOMAIN_TERMS):
-            return ScopeCheck(False, "incomplete")
+            return ScopeCheck(False, "incomplete", mode="incomplete")
     elif (
         len(remaining_after_filler) == 1
         and any(t in _REQUEST_STARTER_WORDS for t in tokens)
@@ -599,11 +585,133 @@ def check_query_scope(
             for term in _FUZZY_DOMAIN_TERMS
         )
     ):
-        return ScopeCheck(False, "incomplete")
+        return ScopeCheck(False, "incomplete", mode="incomplete")
 
-    # 8. Catch-all: anything remaining without electronics signals, casual small talk, or incomplete shape
-    #    is an off-topic question or unrecognized non-electronic product (e.g. "best kayak", "Patagonia fleece").
-    return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE)
+    return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, mode="off_topic")
+
+
+def _scope_check_from_ml_label(label: str, ml_meta: dict[str, Any]) -> ScopeCheck:
+    if label in {"specific_product", "comparison", "general_shopping"}:
+        return ScopeCheck(True, "ok", mode=label, ml_scope=ml_meta)
+    if label == "off_topic":
+        return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, mode="off_topic", ml_scope=ml_meta)
+    if label == "casual":
+        return ScopeCheck(False, "casual", mode="casual", ml_scope=ml_meta)
+    return ScopeCheck(False, "incomplete", mode="incomplete", ml_scope=ml_meta)
+
+
+def check_query_scope(
+    query: str,
+    history: list[dict[str, str]] | None = None,
+) -> ScopeCheck:
+    """Classify a chat turn using Model 1 (6-class ML Chat Scope & Mode Classifier).
+
+    Security & fallback discipline:
+      1. Prompt injection regex always runs first as a hard security gate.
+      2. Model 1 predicts one of 6 calibrated classes (`specific_product`, `comparison`,
+         `general_shopping`, `off_topic`, `casual`, `incomplete`) and drives both domain
+         gating and chatbot response mode.
+      3. Conversation history resolves short refinement follow-ups (e.g. "cheaper?",
+         "any other options?") when a prior electronics turn exists, while still blocking
+         mid-conversation off-topic switches (e.g. "cheaper running shoes?").
+      4. Deterministic rules only take over if Model 1 is missing or its confidence falls
+         below `config.CHAT_SCOPE_CONFIDENCE_THRESHOLD`.
+    """
+    text = str(query or "").strip()
+    if not text:
+        return ScopeCheck(
+            False,
+            "incomplete",
+            mode="incomplete",
+            ml_scope={"label": "incomplete", "confidence": 1.0, "source": "empty_input"},
+        )
+
+    # 1. Hard security gate: prompt injection / jailbreak always blocked first
+    if _INJECTION_RE.search(text):
+        return ScopeCheck(
+            False,
+            "prompt_injection",
+            INJECTION_RESPONSE,
+            mode="prompt_injection",
+            ml_scope={"label": "prompt_injection", "confidence": 1.0, "source": "security_gate"},
+        )
+
+    cleaned = " ".join(re.sub(r"[^a-zA-Z0-9'\s]", " ", text).split())
+    if not cleaned:
+        return ScopeCheck(
+            False,
+            "casual",
+            mode="casual",
+            ml_scope={"label": "casual", "confidence": 1.0, "source": "punctuation_only"},
+        )
+
+    # 2. Primary ML classification via Model 1
+    scope_service = get_chat_scope_service()
+    pred = scope_service.predict(text)
+    if pred is None:
+        fallback = _rule_check_query_scope(text, history)
+        return ScopeCheck(
+            allowed=fallback.allowed,
+            reason=fallback.reason,
+            refusal_message=fallback.refusal_message,
+            relevance_score=fallback.relevance_score,
+            mode=fallback.mode,
+            ml_scope={"label": fallback.mode or fallback.reason, "confidence": 0.0, "source": "rule_fallback"},
+        )
+
+    ml_meta = dict(pred)
+    label = str(ml_meta["label"])
+    has_anchor = _history_has_electronics_anchor(history)
+    corrected_text, _ = correct_query_typos(text)
+    has_electronics = _has_strict_electronics_signal(text) or _has_strict_electronics_signal(corrected_text)
+
+    # 3. Context-aware history resolution for short refinement follow-ups
+    is_pure_refinement = bool(
+        not has_electronics
+        and _only_price_and_refinement_tokens(cleaned)
+        and (
+            _REFINEMENT_WITH_HISTORY_RE.search(cleaned)
+            or _has_price_constraint(text)
+        )
+        and not re.match(r"^(?:you(?:'re|\s+are)|u\s+r)\b", cleaned, re.IGNORECASE)
+    )
+    if has_anchor and is_pure_refinement and label in {"incomplete", "casual"}:
+        resolved = "comparison" if re.search(r"\b(?:compare|difference|vs\.?|versus)\b", cleaned, re.I) else "general_shopping"
+        ml_meta["raw_label"] = label
+        ml_meta["label"] = resolved
+        ml_meta["in_domain"] = True
+        ml_meta["history_resolved"] = True
+        return _scope_check_from_ml_label(resolved, ml_meta)
+
+    # Without prior electronics history, a bare refinement without a price bound or product ("any other options?") is incomplete
+    if (
+        not has_anchor
+        and not has_electronics
+        and not _has_price_constraint(text)
+        and label in {"general_shopping", "comparison", "specific_product"}
+        and _only_price_and_refinement_tokens(cleaned)
+    ):
+        ml_meta["raw_label"] = label
+        ml_meta["label"] = "incomplete"
+        ml_meta["in_domain"] = False
+        ml_meta["no_history_resolved"] = True
+        return _scope_check_from_ml_label("incomplete", ml_meta)
+
+    # 4. Low-confidence tie-breaker: defer to deterministic rules only when Model 1 is uncertain
+    if ml_meta.get("low_confidence"):
+        fallback = _rule_check_query_scope(text, history)
+        ml_meta["used_fallback"] = True
+        ml_meta["fallback_reason"] = fallback.reason
+        return ScopeCheck(
+            allowed=fallback.allowed,
+            reason=fallback.reason,
+            refusal_message=fallback.refusal_message,
+            relevance_score=fallback.relevance_score,
+            mode=fallback.mode or label,
+            ml_scope=ml_meta,
+        )
+
+    return _scope_check_from_ml_label(label, ml_meta)
 
 
 # ---------------------------------------------------------------------------
@@ -630,9 +738,9 @@ def gate_retrieved_products(
 ) -> tuple[ScopeCheck, list[dict[str, Any]]]:
     """Verify retrieved candidates have real relevance before invoking the LLM.
 
-    Catches zero-score fallback matches (e.g., an unfamiliar non-electronic model code like
-    'Breville BES870XL' returning score=0.0 chargers in hybrid lexical mode) as well as
-    weak dense similarity when dense embeddings are active.
+    Primary path uses Model 2 (calibrated ML LTR Relevance Reranker, `tau_query` & `tau_item`)
+    when available on a real catalog retriever; gracefully falls back to empirically calibrated
+    Stage-1 score thresholds for synthetic test stubs or missing model artifacts.
     """
     if not products:
         return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=0.0), []
@@ -640,29 +748,6 @@ def gate_retrieved_products(
     cleaned_q = " ".join(re.sub(r"[^a-zA-Z0-9'\s]", " ", query).split())
     is_pure_price_filter = _has_price_constraint(query) and _only_price_and_refinement_tokens(cleaned_q)
 
-    top_score = _valid_score(products[0].get("score"))
-    min_score_floor = RAG_MIN_HYBRID_SCORE
-    if top_score is not None and top_score < min_score_floor and not is_pure_price_filter:
-        strict_elec = _has_strict_electronics_signal(query)
-        constraints = extract_query_constraints(query)
-        is_known_domain = bool(constraints["category"] or constraints["brand"]) or (
-            strict_elec and bool(_STRICT_ELECTRONICS_RE.search(_strip_non_electronic_contexts(query)))
-        )
-        if not is_known_domain and not has_history:
-            return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, relevance_score=top_score), []
-        return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=top_score), []
-
-    # Drop any candidates below the evaluated absolute/relative floor (except pure price-filter queries).
-    # Comparison arms are already relative-filtered per arm, so apply only the absolute floor across arms.
-    if is_pure_price_filter or top_score is None:
-        kept = list(products)
-    else:
-        cutoff = min_score_floor if is_comparison else max(min_score_floor, top_score * RAG_MIN_RELATIVE_SCORE)
-        kept = [p for p in products if (_valid_score(p.get("score")) or 0.0) >= cutoff]
-        if not kept:
-            return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=top_score), []
-
-    # Check whether query had an explicit electronics category/brand/tech term vs only an alnum code
     scrubbed = _strip_non_electronic_contexts(query)
     constraints = extract_query_constraints(query)
     has_explicit_domain = bool(
@@ -672,9 +757,68 @@ def gate_retrieved_products(
         or _STRICT_SPEC_QUANTITY_RE.search(scrubbed)
     )
 
-    if not has_explicit_domain and not has_history and not _only_price_and_refinement_tokens(
-        " ".join(re.sub(r"[^a-zA-Z0-9'\s]", " ", query).split())
-    ):
+    # Layer 2A: Primary ML Relevance Gate via Model 2
+    reranker = get_reranker_service()
+    has_precomputed_ml = all(_valid_score(p.get("ml_relevance_score")) is not None for p in products)
+    used_ml_gate = False
+    top_rel_score: float | None = None
+    kept: list[dict[str, Any]] = []
+
+    if has_precomputed_ml and reranker.available:
+        used_ml_gate = True
+        ml_scores = [_valid_score(p.get("ml_relevance_score")) or 0.0 for p in products]
+        top_rel_score = max(ml_scores) if ml_scores else 0.0
+        gate_floor = reranker.tau_query * 0.70 if has_history else reranker.tau_query
+        if not is_pure_price_filter and top_rel_score < gate_floor:
+            if not has_explicit_domain and not has_history:
+                return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, relevance_score=top_rel_score), []
+            return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=top_rel_score), []
+        if is_pure_price_filter:
+            kept = list(products)
+        else:
+            item_floor = reranker.tau_item if is_comparison else max(reranker.tau_item, top_rel_score * 0.65)
+            if top_rel_score < reranker.tau_item:
+                item_floor = top_rel_score * 0.70
+            kept = [p for p in products if (_valid_score(p.get("ml_relevance_score")) or 0.0) >= item_floor]
+            if not kept:
+                kept = products[:1]
+    elif reranker.available and retriever is not None:
+        ml_out = reranker.rerank_and_filter(
+            query,
+            products,
+            retriever,
+            is_comparison=is_comparison,
+            is_pure_price_filter=is_pure_price_filter,
+            has_history=has_history,
+        )
+        if ml_out is not None:
+            used_ml_gate = True
+            top_rel_score = float(ml_out["max_relevance"])
+            if not ml_out["passed_gate"]:
+                if not has_explicit_domain and not has_history:
+                    return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, relevance_score=top_rel_score), []
+                return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=top_rel_score), []
+            kept = ml_out["products"]
+
+    # Layer 2B: Fallback static score floor (for lightweight test mocks or missing Model 2 artifact)
+    if not used_ml_gate:
+        top_score = _valid_score(products[0].get("score"))
+        top_rel_score = top_score
+        min_score_floor = RAG_MIN_HYBRID_SCORE
+        if top_score is not None and top_score < min_score_floor and not is_pure_price_filter:
+            if not has_explicit_domain and not has_history:
+                return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, relevance_score=top_score), []
+            return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=top_score), []
+
+        if is_pure_price_filter or top_score is None:
+            kept = list(products)
+        else:
+            cutoff = min_score_floor if is_comparison else max(min_score_floor, top_score * RAG_MIN_RELATIVE_SCORE)
+            kept = [p for p in products if (_valid_score(p.get("score")) or 0.0) >= cutoff]
+            if not kept:
+                return ScopeCheck(False, "low_relevance", NO_MATCHING_PRODUCTS_RESPONSE, relevance_score=top_score), []
+
+    if not has_explicit_domain and not has_history and not _only_price_and_refinement_tokens(cleaned_q):
         # Query only slipped in via an alphanumeric token (e.g. "BES870XL" or "Vitamix A3500").
         # Require at least one distinctive non-year query token to appear in the top product header/summary.
         sig_words = [
@@ -695,7 +839,7 @@ def gate_retrieved_products(
                 (w in top_text) or (w.replace("-", "") in top_squashed)
                 for w in sig_words
             ):
-                return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, relevance_score=top_score), []
+                return ScopeCheck(False, "off_topic", OFF_TOPIC_RESPONSE, relevance_score=top_rel_score), []
 
     # Optional dense cosine gate when neural embeddings are actively loaded on the retriever
     bundle = getattr(retriever, "_bundle", None)
@@ -714,7 +858,7 @@ def gate_retrieved_products(
         except Exception:
             pass
 
-    return ScopeCheck(True, "ok", relevance_score=top_score), kept
+    return ScopeCheck(True, "ok", relevance_score=top_rel_score), kept
 
 
 def is_refusal_or_no_match_answer(answer: str) -> bool:

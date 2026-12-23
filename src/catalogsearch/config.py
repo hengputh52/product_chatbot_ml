@@ -28,12 +28,15 @@ CLEAN_PRODUCTS_PATH: Path = PROCESSED_DATA_DIR / "products_clean.jsonl"
 CLEAN_PRODUCTS_CSV_PATH: Path = PROCESSED_DATA_DIR / "products_clean.csv"
 
 INTENT_QUERIES_PATH: Path = LABELED_DATA_DIR / "intent_queries.csv"
+CHAT_SCOPE_QUERIES_PATH: Path = LABELED_DATA_DIR / "chat_scope_queries.csv"
 RELEVANCE_JUDGMENTS_PATH: Path = LABELED_DATA_DIR / "relevance_judgments.csv"
 BENCHMARK_QUERIES_PATH: Path = LABELED_DATA_DIR / "benchmark_queries.json"
 
 DB_SCHEMA_PATH: Path = ROOT_DIR / "db" / "schema.sql"
 MODELS_DIR: Path = ROOT_DIR / "models"
 LATEST_MODEL_POINTER: Path = MODELS_DIR / "latest.json"
+LATEST_CHAT_SCOPE_POINTER: Path = MODELS_DIR / "chat_scope_latest.json"
+LATEST_RERANKER_POINTER: Path = MODELS_DIR / "relevance_reranker_latest.json"
 
 LOGS_DIR: Path = ROOT_DIR / "logs"
 QUERY_LOG_PATH: Path = LOGS_DIR / "query_logs.jsonl"
@@ -182,6 +185,15 @@ QUESTION_STARTER_WORDS: frozenset[str] = frozenset(
 # Intent classifier settings
 # ---------------------------------------------------------------------------
 INTENT_LABELS: tuple[str, str] = ("search", "info")
+CHAT_SCOPE_LABELS: tuple[str, ...] = (
+    "specific_product",
+    "comparison",
+    "general_shopping",
+    "off_topic",
+    "casual",
+    "incomplete",
+)
+CHAT_SCOPE_CONFIDENCE_THRESHOLD: float = 0.55
 TEST_SIZE: float = 0.25
 CV_FOLDS: int = 5
 RANDOM_STATE: int = 42

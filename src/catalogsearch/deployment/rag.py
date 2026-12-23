@@ -24,10 +24,13 @@ from catalogsearch.deployment.guardrails import (
     RAG_MIN_RELATIVE_SCORE,
     ScopeCheck,
     _REFINEMENT_WITH_HISTORY_RE,
+    _has_price_constraint,
+    _only_price_and_refinement_tokens,
     check_query_scope,
     gate_retrieved_products,
     is_refusal_or_no_match_answer,
 )
+from catalogsearch.deployment.ml_chat import get_reranker_service
 from catalogsearch.deployment.retrieval import (
     MAX_PRICE_RE,
     ProductRetriever,
@@ -1755,21 +1758,60 @@ def _dedupe_color_variants(candidates: list[dict[str, Any]]) -> list[dict[str, A
     return unique
 
 
+def _ml_rerank_shortlist(
+    query: str,
+    candidates: list[dict[str, Any]],
+    retriever: ProductRetriever,
+    *,
+    is_comparison: bool = False,
+    has_history: bool = False,
+) -> list[dict[str, Any]]:
+    """Score, rerank, and filter candidates via Model 2 (falls back to static ratio filter)."""
+    if not candidates:
+        return []
+    reranker = get_reranker_service()
+    if reranker.available:
+        cleaned_q = " ".join(re.sub(r"[^a-zA-Z0-9'\s]", " ", query).split())
+        is_pure_price = _has_price_constraint(query) and _only_price_and_refinement_tokens(cleaned_q)
+        ml_out = reranker.rerank_and_filter(
+            query,
+            candidates,
+            retriever,
+            is_comparison=is_comparison,
+            is_pure_price_filter=is_pure_price,
+            has_history=has_history,
+        )
+        if ml_out is not None:
+            if ml_out["passed_gate"]:
+                return ml_out["products"]
+            # Preserve the highest-scoring rejected item (carrying its low ml_relevance_score)
+            # so gate_retrieved_products() classifies off_topic vs low_relevance cleanly.
+            return ml_out.get("top_scored") or []
+    return _filter_relevant_candidates(candidates)
+
+
 def _retrieve_for_rag(
     query: str,
     retriever: ProductRetriever,
     top_k: int,
     history: list[dict[str, str]] | None = None,
+    *,
+    scope_mode: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve grounded products using hybrid search + inferred category/budget constraints.
+    """Retrieve grounded products using Stage-1 hybrid search + Model 2 ML LTR reranking.
 
     - Typo queries are corrected before constraint extraction and retrieval.
-    - Specific single-product questions narrow to 1 exact matching product.
-    - Specific N-product comparisons return 1 best match per compared arm (e.g., 2 products).
-    - Non-specific comparisons interleave diverse products from each arm.
-    - General shopping queries apply the empirically evaluated relevance floor/ratio.
+    - Model 1's `scope_mode` (`specific_product`, `comparison`, `general_shopping`) drives
+      candidate narrowing and alignment count.
+    - Model 2 scores and reranks Stage-1 candidates (`ml_relevance_score`) and drops
+      candidates below the CV-learned threshold `tau_item`.
     """
-    if classify_chat_turn(query, history) != "product":
+    if scope_mode is None:
+        scope = check_query_scope(query, history)
+        if not scope.allowed:
+            return []
+        scope_mode = scope.mode
+    elif scope_mode not in {"specific_product", "comparison", "general_shopping"}:
         return []
 
     corrected_raw, _ = correct_query_typos(query)
@@ -1780,11 +1822,11 @@ def _retrieve_for_rag(
     max_price = constraints["max_price"]
     budget_oriented = constraints["budget_oriented"]
 
-    # For comparison queries ("compare X and/vs Y" or "X or Y"), retrieve each item separately
+    # For comparison queries ("compare X and/vs Y" or "X or Y"), retrieve & ML-rerank each arm separately
     sub_queries = split_comparison_query(query)
     if sub_queries:
         specific_compare = _is_specific_comparison(sub_queries)
-        per_arm_k = max(top_k, 8)
+        per_arm_k = max(top_k * 2, 12)
         arm_results: list[list[dict[str, Any]]] = []
         for sub_q in sub_queries:
             sub_cat = extract_query_constraints(sub_q)["category"] or inferred_cat
@@ -1795,8 +1837,8 @@ def _retrieve_for_rag(
                 inferred_cat=sub_cat,
                 max_price=max_price,
             )
+            arm_hits = _ml_rerank_shortlist(sub_q, arm_hits, retriever, is_comparison=False, has_history=bool(history))
             arm_hits = _narrow_by_query_variants(sub_q, arm_hits)
-            arm_hits = _filter_relevant_candidates(arm_hits)
             if specific_compare:
                 arm_results.append(arm_hits[:1])
             else:
@@ -1819,8 +1861,11 @@ def _retrieve_for_rag(
         if merged:
             return merged[:target_cap]
 
-    specific_single = _is_specific_product_query(query)
-    candidate_k = max(top_k * 4, 20) if budget_oriented else (max(top_k, 10) if specific_single else top_k)
+    specific_single = (
+        (scope_mode == "specific_product" and not _MULTI_OPTION_CUE_RE.search(query))
+        or _is_specific_product_query(query)
+    )
+    candidate_k = max(top_k * 4, 20) if budget_oriented else max(top_k * 3, 15)
     candidates = _retrieve_single_arm(
         query=query,
         retriever=retriever,
@@ -1828,20 +1873,25 @@ def _retrieve_for_rag(
         inferred_cat=inferred_cat,
         max_price=max_price,
     )
+    candidates = _ml_rerank_shortlist(query, candidates, retriever, has_history=bool(history))
     candidates = _narrow_by_query_variants(query, candidates)
-    candidates = _filter_relevant_candidates(candidates)
 
     if specific_single and candidates:
         return candidates[:1]
 
-    # When user asks for "budget" / "cheap" / "affordable", balance relevance with affordability
+    # When user asks for "budget" / "cheap" / "affordable", balance ML relevance with affordability
     if budget_oriented and len(candidates) > 1:
         priced = [c for c in candidates if _valid_number(c.get("price")) is not None]
         if priced:
             prices = [float(c["price"]) for c in priced]
             min_p, max_p = min(prices), max(prices)
             price_span = max(max_p - min_p, 1.0)
-            rel_scores = [_valid_number(c.get("score")) or 0.0 for c in priced]
+            rel_scores = [
+                _valid_number(c.get("ml_relevance_score"))
+                if _valid_number(c.get("ml_relevance_score")) is not None
+                else (_valid_number(c.get("score")) or 0.0)
+                for c in priced
+            ]
             min_s, max_s = min(rel_scores), max(rel_scores)
             score_span = max_s - min_s
             scored = []
@@ -1914,7 +1964,13 @@ def _prepare_rag(
     condensed = condense_query(corrected_query, history)
     used_history = condensed != corrected_query
     sub_queries = split_comparison_query(condensed)
-    products = _retrieve_for_rag(query=corrected_query, retriever=active_retriever, top_k=top_k, history=history)
+    products = _retrieve_for_rag(
+        query=corrected_query,
+        retriever=active_retriever,
+        top_k=top_k,
+        history=history,
+        scope_mode=scope.mode,
+    )
     post_scope, gated_products = gate_retrieved_products(
         condensed,
         products,
@@ -1922,11 +1978,19 @@ def _prepare_rag(
         has_history=used_history,
         is_comparison=bool(sub_queries),
     )
-    if not post_scope.allowed:
-        return [], "", None, post_scope
+    merged_scope = ScopeCheck(
+        allowed=post_scope.allowed,
+        reason=post_scope.reason,
+        refusal_message=post_scope.refusal_message,
+        relevance_score=post_scope.relevance_score,
+        mode=scope.mode,
+        ml_scope=scope.ml_scope,
+    )
+    if not merged_scope.allowed:
+        return [], "", None, merged_scope
 
     formatted_ctx = format_product_context(gated_products)
-    if sub_queries and not _is_specific_comparison(sub_queries):
+    if (scope.mode == "comparison" or sub_queries) and not _is_specific_comparison(sub_queries):
         formatted_ctx = (
             "Guidance: The user asked a general comparison without naming specific models. "
             "First give a clear, concise general overview comparing the brands, categories, or features asked about "
@@ -1935,14 +1999,14 @@ def _prepare_rag(
             "specific models or a budget for a tailored head-to-head comparison.\n\n"
             f"{formatted_ctx}"
         )
-    elif not sub_queries and not _is_specific_product_query(condensed):
+    elif not sub_queries and scope.mode != "specific_product" and not _is_specific_product_query(condensed):
         formatted_ctx = (
             "Guidance: This is a general electronics query without a single specific model named. "
             "Give a helpful general overview or buying guidance first, and recommend only the catalog products "
             "below that genuinely fit (citing [n] and exact listed prices).\n\n"
             f"{formatted_ctx}"
         )
-    return gated_products, formatted_ctx, history, post_scope
+    return gated_products, formatted_ctx, history, merged_scope
 
 
 def align_products_with_answer(
@@ -1999,6 +2063,7 @@ def _refusal_payload(scope: ScopeCheck) -> dict[str, Any]:
         "provider": "guardrail",
         "refused": True,
         "scope_reason": scope.reason,
+        "ml_scope": scope.ml_scope,
     }
 
 
@@ -2009,6 +2074,7 @@ def _final_fields(
     client: BaseLLMClient,
     *,
     scope_reason: str = "ok",
+    ml_scope: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     answer = normalize_markdown_answer(answer)
     grounding = analyze_grounding(answer, products, query=query)
@@ -2026,6 +2092,7 @@ def _final_fields(
         "provider": client.provider,
         "refused": refused,
         "scope_reason": "refused" if refused else scope_reason,
+        "ml_scope": ml_scope,
     }
 
 
@@ -2037,7 +2104,7 @@ async def generate_answer(
     llm_client: BaseLLMClient | None = None,
 ) -> dict[str, Any]:
     """Module contract: returns {'answer', 'retrieved_products', 'grounded', 'grounding': {...},
-    'used_fallback': bool, 'provider': str, 'refused': bool, 'scope_reason': str}."""
+    'used_fallback': bool, 'provider': str, 'refused': bool, 'scope_reason': str, 'ml_scope': dict|None}."""
     products, context, llm_history, scope = _prepare_rag(query, history, top_k, retriever)
     if scope.reason in {"prompt_injection", "off_topic", "low_relevance"}:
         return _refusal_payload(scope)
@@ -2057,7 +2124,9 @@ async def generate_answer(
         client = GroundedFallbackClient()
         answer = await client.generate(query=llm_query, context=context, history=llm_history)
 
-    aligned_products, fields = _final_fields(answer, products, llm_query, client, scope_reason=scope.reason)
+    aligned_products, fields = _final_fields(
+        answer, products, llm_query, client, scope_reason=scope.reason, ml_scope=scope.ml_scope
+    )
     return {"retrieved_products": aligned_products, **fields}
 
 
@@ -2114,6 +2183,11 @@ async def generate_answer_stream(
             yield {"event": "token", "data": {"token": chunk}}
 
     aligned_products, fields = _final_fields(
-        "".join(parts).strip(), products, llm_query, client, scope_reason=scope.reason
+        "".join(parts).strip(),
+        products,
+        llm_query,
+        client,
+        scope_reason=scope.reason,
+        ml_scope=scope.ml_scope,
     )
     yield {"event": "done", "data": {**fields, "retrieved_products": aligned_products}}

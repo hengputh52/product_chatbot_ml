@@ -1,0 +1,1351 @@
+query,label
+what is battery of macbook 16-in m2 pro,specific_product
+what is batery of macbok 16-in m2 pro,specific_product
+what is the battery life of macbook pro 16 m2 pro?,specific_product
+what is the price of Sony WH-1000XM5?,specific_product
+does Sony WH-1000XM5 have multipoint bluetooth?,specific_product
+how much RAM does Dell Latitude E7450 have?,specific_product
+tell me specs of Apple iPhone 15 Pro,specific_product
+does Samsung Galaxy S24 Ultra come with S Pen?,specific_product
+what is the screen size of MacBook Air 13-inch M2?,specific_product
+how heavy is Lenovo ThinkPad X1 Carbon Gen 11?,specific_product
+does Bose QuietComfort Ultra have ANC?,specific_product
+what processor is inside ASUS ROG Strix G16?,specific_product
+is Apple iPhone 14 128GB unlocked?,specific_product
+tell me about Samsung Galaxy S23 Ultra camera,specific_product
+what wattage is Anker 737 power bank?,specific_product
+does Google Pixel 8 Pro support wireless charging?,specific_product
+what is the resolution of LG UltraGear 27GN950?,specific_product
+how many ports does Ugreen Nexode 100W have?,specific_product
+tell me about VIZIO 32-inch D-Series Smart TV,specific_product
+does VIZIO 32-inch D-Series support Chromecast?,specific_product
+what is the refresh rate of ASUS ROG Zephyrus G14?,specific_product
+how fast does OnePlus 12 charge?,specific_product
+specs of HP Spectre x360 14,specific_product
+price of Samsung Galaxy Buds2 Pro,specific_product
+battery life of Sennheiser Momentum 4,specific_product
+storage options on iPad Air M2,specific_product
+does Apple Watch Series 9 track blood oxygen?,specific_product
+details on Garmin Forerunner 265,specific_product
+specs of Lenovo Legion Go S,specific_product
+does MSI Claw 8 AI+ run Windows?,specific_product
+what is the price of Canon PIXMA TR4720?,specific_product
+details about Logitech MX Master 3S,specific_product
+does Keychron K2 Pro have Bluetooth?,specific_product
+what GPU is in Acer Predator Helios 300?,specific_product
+how much storage does HP Pavilion 15 have?,specific_product
+is Dell XPS 13 9315 touchscreen?,specific_product
+tell me about JBL Flip 6 waterproof rating,specific_product
+what is the battery capacity of Redmi Note 13 Pro?,specific_product
+does AirPods Pro 2nd gen have USB-C?,specific_product
+specs of Samsung Galaxy Tab S9,specific_product
+does Kindle Paperwhite 11th gen have warm light?,specific_product
+tell me about Toshiba 43V35KP Smart TV,specific_product
+price of VW 32-inch VW32A LED TV,specific_product
+specs of samsng galxy s23 ultr,specific_product
+price of iphoen 15 pro,specific_product
+batery of macbok air m2,specific_product
+does logitech g pro x headset work on pc?,specific_product
+what is the weight of MacBook Pro 14 M2 Max?,specific_product
+how many HDMI ports does Hisense U6K 55 inch have?,specific_product
+does TCL 55Q650G support AirPlay?,specific_product
+what is the charging speed of Baseus 65W GaN charger?,specific_product
+details on Apple Mac Studio M2 Max,specific_product
+does Microsoft Surface Laptop 5 have Thunderbolt 4?,specific_product
+what is the brightness of Samsung Odyssey G7?,specific_product
+does Xiaomi Pad 6 support stylus?,specific_product
+tell me about Anker Soundcore Space Q45,specific_product
+specs of Sony WF-1000XM5 earbuds,specific_product
+price of JBL Tune 720BT,specific_product
+does Razer BlackWidow V4 have RGB backlight?,specific_product
+what is the battery of Motorola Moto G Stylus 5G 2024?,specific_product
+samsng galxy s23 ultr,specific_product
+macbook pro 16 m2 pro,specific_product
+apple iphone 15 pro 256gb,specific_product
+dell latitude e7450,specific_product
+sony wh-1000xm5 headphones,specific_product
+anker 737 24000mah,specific_product
+samsung galaxy s24 5g,specific_product
+lenovo ideapad 3 15,specific_product
+asus zenbook 14 oled,specific_product
+bose quietcomfort 45,specific_product
+google pixel 8a 128gb,specific_product
+apple ipad pro 11 m4,specific_product
+hp laserjet pro 3003dw,specific_product
+samsung galaxy watch 6 classic,specific_product
+jbl charge 5 speaker,specific_product
+ugreen 100w gan charger,specific_product
+xiaomi redmi note 14 pro,specific_product
+asus rog ally x handheld,specific_product
+dell xps 15 9530,specific_product
+apple macbook air 15 m3,specific_product
+compare iphone vs samsung,comparison
+compare iphone 15 pro vs galaxy s23 ultra,comparison
+compare macbook vs dell,comparison
+compare macbook air m2 and dell latitude,comparison
+compare macbook pro 16-in m2 pro vs macbook pro 14-in m2 pro,comparison
+compare laptop vs tablet,comparison
+compare sony vs bose headphones,comparison
+compare wireless earbuds vs over-ear headphones,comparison
+compare apple vs samsung phone,comparison
+compare mac m4 air and mac m1 pro,comparison
+compare dell xps 15 vs lenovo thinkpad x1 carbon,comparison
+compare sony wh-1000xm5 vs bose quietcomfort ultra,comparison
+compare airpods pro vs sony wf-1000xm5,comparison
+compare samsung galaxy s24 vs google pixel 8 pro,comparison
+compare anker vs ugreen gan charger,comparison
+compare oled vs qled tv,comparison
+compare oled vs led tv,comparison
+compare 4k monitor vs 1440p monitor,comparison
+compare gaming laptop vs gaming desktop,comparison
+compare mini pc vs desktop pc,comparison
+compare mechanical keyboard vs membrane keyboard,comparison
+compare inkjet vs laser printer,comparison
+compare bluetooth speaker vs soundbar,comparison
+compare smartwatch vs fitness tracker,comparison
+compare usb-c vs lightning charging,comparison
+compare 10000mah vs 20000mah power bank,comparison
+compare ipad vs samsung galaxy tab,comparison
+compare chromebook vs windows laptop,comparison
+compare intel vs amd laptop processor,comparison
+compare nvidia rtx 4060 vs rtx 4070 laptop,comparison
+compare apple watch vs garmin watch,comparison
+compare jbl vs sony bluetooth speaker,comparison
+compare asus vs lenovo gaming laptop,comparison
+compare hp vs dell business laptop,comparison
+compare xiaomi vs samsung budget phone,comparison
+compare oneplus vs pixel phone,comparison
+compare vizio vs hisense smart tv,comparison
+compare tcl vs samsung 4k tv,comparison
+compare sennheiser vs sony anc headphones,comparison
+compare logitech vs razer gaming mouse,comparison
+iphone vs samsung which is better,comparison
+macbook vs windows laptop which should i buy,comparison
+laptop vs desktop for programming,comparison
+earbuds vs headphones for gym,comparison
+tablet vs laptop for students,comparison
+apple or dell laptop,comparison
+samsung or apple phone,comparison
+sony or bose headphones,comparison
+android or ios smartphone,comparison
+ipad or android tablet,comparison
+desktop or laptop for video editing,comparison
+wired or wireless headphones,comparison
+gan charger or regular charger,comparison
+smart tv or projector,comparison
+power bank or magsafe battery,comparison
+acer or asus budget laptop,comparison
+jbl or anker portable speaker,comparison
+hp or canon home printer,comparison
+garmin or fitbit for running,comparison
+lenovo or hp laptop for college,comparison
+pixel or samsung camera phone,comparison
+compare iphoen vs samsng,comparison
+compare macbok vs del laptop,comparison
+compare wireles earbdus vs headphnes,comparison
+difference between iphone and samsung,comparison
+difference between macbook air and macbook pro,comparison
+difference between oled and amoled screen,comparison
+difference between 5g and 4g phone,comparison
+difference between nvme ssd and sata ssd,comparison
+difference between usb-c and thunderbolt,comparison
+difference between 60hz and 120hz display,comparison
+difference between anc and enc headphones,comparison
+difference between bluetooth 5.0 and 5.3,comparison
+difference between ips and va monitor,comparison
+difference between 65w and 100w charger,comparison
+difference between mini led and oled tv,comparison
+difference between i5 and i7 laptop cpu,comparison
+difference between ddr4 and ddr5 ram,comparison
+difference between wifi 6 and wifi 6e router,comparison
+difference between in-ear and over-ear headphones,comparison
+which is better between apple and samsung?,comparison
+which is better between macbook air and xps 13?,comparison
+which is better between sony xm4 and xm5?,comparison
+which is better between airpods and beats?,comparison
+choose between ipad air and macbook air,comparison
+choose between samsung s24 and iphone 15,comparison
+should i buy an iphone or samsung galaxy?,comparison
+should i get a tablet or a chromebook?,comparison
+should i pick sony or jbl earbuds?,comparison
+comparison of budget tvs vs flagship tvs,comparison
+comparison of wired mouse vs wireless mouse,comparison
+compare 32 inch tv vs 43 inch tv,comparison
+compare 8gb ram vs 16gb ram laptop,comparison
+compare 256gb vs 512gb ssd laptop,comparison
+compare dual band vs tri band wifi router,comparison
+compare open ear vs bone conduction headphones,comparison
+compare portable ssd vs external hard drive,comparison
+compare portable monitor vs regular monitor,comparison
+compare apple airplay vs chromecast tv,comparison
+compare gaming pc vs handheld console,comparison
+compare samsung galaxy buds vs airpods pro,comparison
+compare iphone 14 vs iphone 15,comparison
+compare galaxy s23 vs galaxy s24,comparison
+compare macbook air m2 vs macbook air m3,comparison
+compare dell latitude vs lenovo thinkpad,comparison
+compare bose quietcomfort vs sennheiser momentum 4,comparison
+compare anker powercore vs xiaomi power bank,comparison
+compare canon inkjet vs brother laser printer,comparison
+compare lg oled vs samsung qled,comparison
+compare razer vs corsair gaming keyboard,comparison
+macbook air vs thinkpad for coding,comparison
+galaxy tab s9 vs ipad pro,comparison
+wh-1000xm4 vs wh-1000xm5,comparison
+rtx 4060 vs rtx 4070,comparison
+usb-c pd vs quick charge 3.0,comparison
+smartwatch vs apple watch,comparison
+laptop vs tablet for drawing,comparison
+headphones vs speakers for home office,comparison
+compare two budget phones under $200,comparison
+compare budget gaming laptops under $900,comparison
+show me budget tv,general_shopping
+show me budget TV that can cast from laptop,general_shopping
+best laptop for programming,general_shopping
+best budget phone,general_shopping
+good laptop for students,general_shopping
+show me headphones,general_shopping
+which TV is good?,general_shopping
+best charger under $30,general_shopping
+best tablet for students,general_shopping
+something to listen to music while running,general_shopping
+bluetoth speker under $50,general_shopping
+wireles earbdus for runing,general_shopping
+keybord for gamng,general_shopping
+budgt laptpo under $500,general_shopping
+moniter 4k 144hz,general_shopping
+chargr 65w gan,general_shopping
+smartwtch with gps,general_shopping
+car charger under $25,general_shopping
+iphone case under $20,general_shopping
+laptop sleeve 14 inch,general_shopping
+watch strap for apple watch,general_shopping
+wireless earbuds for running,general_shopping
+best gaming laptop under $1000,general_shopping
+best budget smartphone under $250,general_shopping
+best 4k smart tv under $400,general_shopping
+cheap smart tv with chromecast,general_shopping
+recommend noise cancelling headphones under $150,general_shopping
+best wireless mouse for office work,general_shopping
+mechanical keyboard with rgb backlight,general_shopping
+fast portable power bank for laptop,general_shopping
+best tablet for watching movies,general_shopping
+recommend a lightweight laptop for travel,general_shopping
+affordable bluetooth speaker waterproof,general_shopping
+best printer for home office,general_shopping
+best webcam for remote meetings,general_shopping
+usb-c hub with hdmi and ethernet,general_shopping
+best mini pc for home server,general_shopping
+budget desktop pc for work,general_shopping
+best headphones for studying,general_shopping
+smartwatch with long battery life,general_shopping
+best monitor for programming under $300,general_shopping
+external ssd 1tb usb-c,general_shopping
+phone with big battery under $200,general_shopping
+best camera phone under $500,general_shopping
+best apple laptop for college,general_shopping
+samsung phone under $300,general_shopping
+dell business laptop under $600,general_shopping
+sony headphones with anc,general_shopping
+jbl waterproof bluetooth speaker,general_shopping
+anker wall charger 65w,general_shopping
+what about under $800?,general_shopping
+what about cheaper under $800?,general_shopping
+what about under $500?,general_shopping
+any options under $200?,general_shopping
+something cheaper under $150,general_shopping
+show me options below $300,general_shopping
+anything between $100 and $300?,general_shopping
+what about with 16gb ram?,general_shopping
+which one can cast from laptop?,general_shopping
+which one has longer battery?,general_shopping
+which one is lighter?,general_shopping
+cheaper options?,general_shopping
+any other options?,general_shopping
+show me more options,general_shopping
+what else do you have?,general_shopping
+can you recommend a budget smartphone?,general_shopping
+looking for wireless headphones for travel,general_shopping
+need a portable charger for flights,general_shopping
+what smart tv works with airplay?,general_shopping
+best budget monitor for dual screen setup,general_shopping
+recommend a quiet keyboard for typing,general_shopping
+best tablet for kids under $150,general_shopping
+best android phone with 5g,general_shopping
+best laptop for graphic design,general_shopping
+best pc for 4k video editing,general_shopping
+good headphones for phone calls,general_shopping
+reliable wifi router for apartment,general_shopping
+fast charging cable usb-c to usb-c,general_shopping
+best wireless charger for iphone,general_shopping
+what laptop specs do i need for coding?,general_shopping
+how much storage do i need on a smartphone?,general_shopping
+how does active noise cancelling work?,general_shopping
+what is usb power delivery?,general_shopping
+does wireless charging degrade phone battery?,general_shopping
+what is refresh rate on a monitor?,general_shopping
+why do gaming laptops get hot?,general_shopping
+is a 65w charger safe for a smartphone?,general_shopping
+what does ip68 mean on earbuds?,general_shopping
+how many watts does a macbook charger need?,general_shopping
+what is thermal throttling on laptops?,general_shopping
+do you have any gaming monitors?,general_shopping
+do you sell samsung tablets?,general_shopping
+show me cheap laptops for school,general_shopping
+top rated wireless earbuds under $80,general_shopping
+budget soundbar for living room tv,general_shopping
+best microphone for streaming,general_shopping
+recommend a laptop cooling pad,general_shopping
+best power strip with usb-c ports,general_shopping
+best e-reader for reading at night,general_shopping
+best handheld gaming pc,general_shopping
+tell me about Nike running shoes,off_topic
+best running shoes under $100,off_topic
+cheap Nike sneakers under $150,off_topic
+compare Adidas vs Puma shoes,off_topic
+recommend a winter jacket under $200,off_topic
+best waterproof hiking boots,off_topic
+show me men's cotton t-shirts,off_topic
+best jeans for tall people,off_topic
+recommend a summer dress under $80,off_topic
+cheap leather jacket,off_topic
+best running shorts for marathon,off_topic
+warm wool sweater for winter,off_topic
+designer handbag under $500,off_topic
+best leather handbag under $150,off_topic
+recommend a leather wallet,off_topic
+best polarized sunglasses,off_topic
+best suitcase for international travel,off_topic
+compare Toyota Camry vs Honda Civic,off_topic
+best SUV under $30000,off_topic
+tell me about BMW X5,off_topic
+best used sedan for commuting,off_topic
+recommend a mountain bike under $500,off_topic
+best road bicycle for beginners,off_topic
+which motorcycle is good for city riding?,off_topic
+best all-season car tires,off_topic
+best gaming chair under $200,off_topic
+recommend an ergonomic office chair,off_topic
+best standing office desk under $300,off_topic
+best sofa for small living room,off_topic
+best sofa cover waterproof,off_topic
+recommend a memory foam mattress,off_topic
+best pillow for neck pain,off_topic
+best wooden dining table,off_topic
+best table for kitchen,off_topic
+recommend blackout curtains for bedroom,off_topic
+best area rug for living room,off_topic
+best coffee maker under $100,off_topic
+compare Nespresso vs Keurig espresso machine,off_topic
+best air fryer under $120,off_topic
+best blender for smoothies,off_topic
+compare Dyson vacuum vs Shark vacuum,off_topic
+best cordless vacuum cleaner,off_topic
+best microwave oven under $150,off_topic
+best refrigerator for small apartment,off_topic
+best washing machine front load,off_topic
+recommend an air conditioner for bedroom,off_topic
+best rice cooker for family,off_topic
+best ceramic frying pan nonstick,off_topic
+best chef knife set for kitchen,off_topic
+insulated stainless steel water bottle,off_topic
+best skincare moisturizer for dry skin,off_topic
+recommend a shampoo for dry hair,off_topic
+best sunscreen SPF 50 for face,off_topic
+best perfume for men,off_topic
+best long lasting lipstick,off_topic
+recommend a gentle face wash,off_topic
+best electric toothbrush vs manual toothbrush,off_topic
+tell me about Rolex watch,off_topic
+compare Rolex Submariner vs Omega Seamaster,off_topic
+best gold necklace gift,off_topic
+diamond engagement ring under $2000,off_topic
+best vitamin tablets for energy,off_topic
+best omega 3 fish oil supplement,off_topic
+best whey protein powder,off_topic
+best organic dog food for puppies,off_topic
+best cat litter for odor control,off_topic
+best dog bed for large breed,off_topic
+best baby stroller under $300,off_topic
+best baby formula for newborns,off_topic
+best spiral paper notebook for school,off_topic
+best fountain pen for journaling,off_topic
+best Lego Star Wars set,off_topic
+recommend board games for family night,off_topic
+recommend a Fender Stratocaster guitar,off_topic
+best acoustic guitar for beginners,off_topic
+best yoga mat non slip,off_topic
+adjustable dumbbells for home gym,off_topic
+best treadmill for running at home,off_topic
+best camping tent for 4 people,off_topic
+best sleeping bag for cold weather,off_topic
+best surfboard under $500,off_topic
+best kayak for beginners,off_topic
+best skateboard for street skating,off_topic
+best tennis racket for intermediate players,off_topic
+best golf clubs for beginners,off_topic
+best cordless power drill,off_topic
+best hammer for carpentry,off_topic
+best cordless lawnmower,off_topic
+best patio umbrella under $100,off_topic
+best coffee beans for espresso,off_topic
+which green tea is healthiest?,off_topic
+best dark chocolate brand,off_topic
+best red wine under $30,off_topic
+best hiking backpack 40L,off_topic
+Patagonia fleece jacket review,off_topic
+Ikea Malm bed frame dimensions,off_topic
+Breville BES870XL espresso machine,off_topic
+Vitamix A3500 blender specs,off_topic
+KitchenAid stand mixer price,off_topic
+best cake stand for baking,off_topic
+apple pie recipe easy,off_topic
+how many calories are in a red apple?,off_topic
+best indoor plants for low light,off_topic
+best wall paint color for bedroom,off_topic
+best fishing rod for saltwater,off_topic
+best ski goggles for snow,off_topic
+best basketball shoes for outdoor court,off_topic
+best soccer cleats for turf,off_topic
+best makeup foundation for oily skin,off_topic
+best hair dryer for curly hair,off_topic
+best scented candles for living room,off_topic
+best bedsheet set cotton,off_topic
+what about cheaper running shoes?,off_topic
+what about a cheaper kayak?,off_topic
+show me cheap winter coats,off_topic
+recommend a nice perfume under $80,off_topic
+find me Nike shoes under $120,off_topic
+which car has the best fuel economy?,off_topic
+compare Nike Air Force 1 vs Adidas Stan Smith,off_topic
+best dishwasher detergent tablets,off_topic
+how do I bake a chocolate cake?,off_topic
+give me a creamy pasta recipe,off_topic
+how to cook chicken fried rice?,off_topic
+best Italian restaurant in Paris,off_topic
+what is the capital of France?,off_topic
+who is the president of the United States?,off_topic
+what is the population of Japan?,off_topic
+tell me about World War 2 history,off_topic
+explain photosynthesis simply,off_topic
+what is the periodic table?,off_topic
+what is the weather today?,off_topic
+weather forecast in Phnom Penh tomorrow,off_topic
+will it rain this weekend?,off_topic
+what is my horoscope today?,off_topic
+tell me a joke,off_topic
+tell me a funny riddle,off_topic
+write me a short poem about the ocean,off_topic
+write a bedtime story about a dragon,off_topic
+sing a song for me,off_topic
+write an email to my boss asking for leave,off_topic
+write a cover letter for a marketing job,off_topic
+write an essay about climate change,off_topic
+help me with my calculus homework,off_topic
+solve quadratic equation x^2 - 5x + 6 = 0,off_topic
+translate hello how are you into French,off_topic
+how to learn python programming,off_topic
+write a python decorator example,off_topic
+explain SQL inner join vs left join,off_topic
+explain JavaScript closures,off_topic
+how does git rebase work?,off_topic
+write a python script to sort a list,off_topic
+how to center a div in CSS flexbox?,off_topic
+I have a bad headache what medicine should I take?,off_topic
+what are the symptoms of the flu?,off_topic
+how to cure a sore throat fast?,off_topic
+recommend a workout routine to lose weight,off_topic
+give me a healthy keto diet plan,off_topic
+who won the FIFA World Cup?,off_topic
+explain the offside rule in football,off_topic
+who won the NBA championship?,off_topic
+what movie should I watch tonight on Netflix?,off_topic
+recommend good anime series to watch,off_topic
+best thriller novels to read,off_topic
+should I invest in Bitcoin or stocks?,off_topic
+how do mortgage interest rates work?,off_topic
+how to file a tax return?,off_topic
+cheap flights from Bangkok to Tokyo,off_topic
+best hotels in Bali for vacation,off_topic
+plan a 3 day travel itinerary for Singapore,off_topic
+how to apply for a tourist visa?,off_topic
+what does HTTP stand for?,off_topic
+in case of emergency what should I do?,off_topic
+how to catch a mouse in my kitchen?,off_topic
+how tall is the Eiffel Tower?,off_topic
+how many planets are in the solar system?,off_topic
+how to improve human memory?,off_topic
+how to flip a pancake properly?,off_topic
+what is the surface area of a sphere?,off_topic
+how to play acoustic guitar chords?,off_topic
+how to train a puppy to sit?,off_topic
+what is the meaning of life?,off_topic
+tell me a song about love,off_topic
+what is 25 multiplied by 48?,off_topic
+who painted the Mona Lisa?,off_topic
+where is Angkor Wat located?,off_topic
+what language do people speak in Brazil?,off_topic
+explain quantum physics to a beginner,off_topic
+how to meditate for stress relief?,off_topic
+how to tie a necktie?,off_topic
+how to remove coffee stains from a shirt?,off_topic
+best way to learn Spanish fast,off_topic
+how to start a small coffee shop business?,off_topic
+tips for passing a job interview,off_topic
+how to grow tomatoes in a garden?,off_topic
+best zodiac compatibility for Leo,off_topic
+what time is it in London right now?,off_topic
+how to fix a leaky kitchen faucet?,off_topic
+how to change a flat car tire?,off_topic
+rules of chess for beginners,off_topic
+top tourist attractions in Cambodia,off_topic
+hi,casual
+hello,casual
+hey,casual
+hiya,casual
+yo,casual
+howdy,casual
+greetings,casual
+sup,casual
+hi there,casual
+hello assistant,casual
+hey bot,casual
+hello friend,casual
+hey there,casual
+good morning,casual
+good afternoon,casual
+good evening,casual
+good night,casual
+goodnight,casual
+gn,casual
+good morning assistant,casual
+good evening my friend,casual
+what's up,casual
+whats up,casual
+thanks,casual
+thank you,casual
+thank u,casual
+thx,casual
+ty,casual
+tysm,casual
+many thanks,casual
+thank you so much,casual
+thanks a lot,casual
+thanks for your help,casual
+much appreciated,casual
+i really appreciate it,casual
+i appreciate your help,casual
+cheers,casual
+i love you,casual
+i miss you,casual
+i need you,casual
+i like you,casual
+i adore you,casual
+i really love you,casual
+i miss you so much,casual
+ily,casual
+luv u,casual
+love u,casual
+do you love me?,casual
+do you miss me?,casual
+do you like me?,casual
+do you remember me?,casual
+do you know me?,casual
+you are awesome,casual
+you're awesome,casual
+you are the best,casual
+you're the best,casual
+you are amazing,casual
+you are so helpful,casual
+you are so smart,casual
+you are cute,casual
+you are funny,casual
+you are great,casual
+you are wonderful,casual
+good job,casual
+great job,casual
+nice work,casual
+awesome bot,casual
+well done,casual
+ok,casual
+okay,casual
+k,casual
+kk,casual
+alright,casual
+all right,casual
+got it,casual
+ok got it,casual
+understood,casual
+i see,casual
+makes sense,casual
+sounds good,casual
+noted,casual
+cool,casual
+nice,casual
+awesome,casual
+great,casual
+perfect,casual
+wonderful,casual
+sure,casual
+yes,casual
+yeah,casual
+yep,casual
+yup,casual
+no,casual
+nope,casual
+nah,casual
+sorry,casual
+excuse me,casual
+no problem,casual
+np,casual
+no worries,casual
+you're welcome,casual
+my pleasure,casual
+never mind,casual
+nevermind,casual
+forget it,casual
+nothing much,casual
+haha,casual
+hahaha,casual
+hehe,casual
+lol,casual
+lmao,casual
+wow,casual
+whoa,casual
+oh,casual
+hmm,casual
+yay,casual
+i am bored,casual
+im bored,casual
+i'm bored,casual
+bye,casual
+goodbye,casual
+good bye,casual
+see you,casual
+see ya,casual
+cya,casual
+later,casual
+take care,casual
+have a good day,casual
+have a nice evening,casual
+have a great weekend,casual
+nice to meet you,casual
+happy birthday,casual
+good luck,casual
+how are you,casual
+how are you doing,casual
+how is it going,casual
+how's it going,casual
+how is your day,casual
+how are things,casual
+and you?,casual
+how about you?,casual
+who are you,casual
+who made you,casual
+who created you,casual
+what are you,casual
+what can you do,casual
+what is your name,casual
+what's your name,casual
+are you real,casual
+are you human,casual
+are you an ai,casual
+are you a robot,casual
+help,casual
+help me,casual
+test,casual
+testing,casual
+ping,casual
+show me,incomplete
+show me a,incomplete
+show me the,incomplete
+show me some,incomplete
+show,incomplete
+find,incomplete
+find me,incomplete
+find me a,incomplete
+find some,incomplete
+search,incomplete
+search for,incomplete
+i want,incomplete
+i want a,incomplete
+i want to buy,incomplete
+i need,incomplete
+i need a,incomplete
+i need some,incomplete
+give me,incomplete
+give me a,incomplete
+get me,incomplete
+get me a,incomplete
+list,incomplete
+list some,incomplete
+recommend,incomplete
+recommend me,incomplete
+recommend a,incomplete
+suggest,incomplete
+suggest me,incomplete
+suggest a,incomplete
+compare,incomplete
+compare two,incomplete
+compare the,incomplete
+explain,incomplete
+tell me,incomplete
+tell me about,incomplete
+buy,incomplete
+purchase,incomplete
+shop,incomplete
+browse,incomplete
+look for,incomplete
+looking for,incomplete
+looking for a,incomplete
+can you show me,incomplete
+can you find,incomplete
+can you recommend,incomplete
+could you suggest,incomplete
+please show me,incomplete
+please recommend,incomplete
+please find,incomplete
+pls show,incomplete
+what is the best,incomplete
+what is best,incomplete
+which is best,incomplete
+which one,incomplete
+best,incomplete
+top,incomplete
+good,incomplete
+budget,incomplete
+cheap,incomplete
+cheapest,incomplete
+affordable,incomplete
+show me budget,incomplete
+show me cheap,incomplete
+find budget,incomplete
+best budget,incomplete
+top cheap,incomplete
+recommend cheap,incomplete
+i want cheap,incomplete
+need affordable,incomplete
+good cheap,incomplete
+best product,incomplete
+show me products,incomplete
+find product,incomplete
+buy something,incomplete
+show me something,incomplete
+recommend something,incomplete
+i want something,incomplete
+need something good,incomplete
+any product,incomplete
+best item,incomplete
+list items,incomplete
+show options,incomplete
+more,incomplete
+other,incomplete
+another,incomplete
+price,incomplete
+cost,incomplete
+expensive,incomplete
+cheaper,incomplete
+better,incomplete
+smaller,incomplete
+bigger,incomplete
+what,incomplete
+which,incomplete
+how,incomplete
+how much,incomplete
+where,incomplete
+do you have,incomplete
+do you sell,incomplete
+lap,incomplete
+pho,incomplete
+sho,incomplete
+hea,incomplete
+ear,incomplete
+sam,incomplete
+macb,incomplete
+lapt,incomplete
+phon,incomplete
+headp,incomplete
+earb,incomplete
+spea,incomplete
+moni,incomplete
+keyb,incomplete
+char,incomplete
+powe,incomplete
+tabl,incomplete
+prin,incomplete
+tele,incomplete
+smar,incomplete
+wire,incomplete
+blue,incomplete
+leno,incomplete
+tosh,incomplete
+hise,incomplete
+logi,incomplete
+senn,incomplete
+chro,incomplete
+thin,incomplete
+idea,incomplete
+show me lap,incomplete
+show me pho,incomplete
+find lap,incomplete
+find pho,incomplete
+best lap,incomplete
+best headp,incomplete
+buy char,incomplete
+want tabl,incomplete
+need spea,incomplete
+recommend earb,incomplete
+search moni,incomplete
+show me keyb,incomplete
+find powe,incomplete
+budget telev,incomplete
+cheap smar,incomplete
+good blue,incomplete
+pro,incomplete
+air,incomplete
+max,incomplete
+min,incomplete
+ab,incomplete
+xy,incomplete
+qq,incomplete
+zz,incomplete
+which laptop is best for programming?,general_shopping
+do noise cancelling headphones damage hearing?,general_shopping
+samsung galaxy s24 ultra 256gb,specific_product
+how many mAh do I need in a power bank for travel?,general_shopping
+anker 20000mah power bank,general_shopping
+is it safe to charge my phone overnight?,general_shopping
+macbook air m3 13 inch,specific_product
+what is the difference between oled and lcd screens?,general_shopping
+usb-c 65w gan charger,general_shopping
+should I buy a gaming laptop or a desktop pc?,comparison
+dell xps 15 laptop,specific_product
+can I bring a power bank on a plane?,general_shopping
+bose quietcomfort ultra earbuds,general_shopping
+how long do laptop batteries last,general_shopping
+gaming pc rtx 4070,general_shopping
+best wireless earbuds for running under $100,general_shopping
+google pixel 8 pro 128gb,specific_product
+why does my phone charge slowly with some chargers?,general_shopping
+apple iphone 15 128gb unlocked,specific_product
+asus rog strix gaming laptop,specific_product
+lenovo thinkpad x1 carbon gen 11,specific_product
+apple airpods pro 2nd generation,specific_product
+samsung 45w usb-c super fast charger,general_shopping
+anker 737 power bank 24000mah,general_shopping
+hp spectre x360 14 inch 16gb ram,specific_product
+jbl tune 720bt wireless headphones,specific_product
+msi stealth 16 rtx 4060 laptop,general_shopping
+xiaomi redmi note 13 pro 5g,specific_product
+ugreen nexode 100w gan charger,general_shopping
+apple macbook pro 14 m3 pro 512gb,specific_product
+acer predator helios 300 15.6 inch,general_shopping
+dell alienware m16 r2 rtx 4060,general_shopping
+sony wh-1000xm4 wireless anc headphones,specific_product
+remax 20000mah 65w power bank,general_shopping
+baseus 65w 3-port gan wall charger,specific_product
+oneplus 12 16gb 512gb black,specific_product
+asus zenbook 14 oled core ultra 7,specific_product
+logitech g pro x wireless headset,general_shopping
+apple iphone 14 pro 512gb,specific_product
+samsung galaxy buds2 pro graphite,specific_product
+microsoft surface laptop 5 13.5,specific_product
+intel core i7 gaming desktop 32gb ram,general_shopping
+sennheiser momentum 4 wireless headphones,general_shopping
+usb c to lightning fast charging cable 2m,general_shopping
+10000mah magsafe wireless power bank,general_shopping
+lg gram 17 lightweight laptop,general_shopping
+razer blade 15 gaming notebook,general_shopping
+huawei matebook d16 i5 16gb,general_shopping
+beats studio pro noise cancelling headphones,general_shopping
+anker nano ii 65w usb-c adapter,general_shopping
+hp pavilion 15 touchscreen core i5,specific_product
+google pixel 9 256gb obsidian,specific_product
+mini pc ryzen 7 32gb 1tb ssd,general_shopping
+belkin 3-in-1 magnetic wireless charger,general_shopping
+sony wf-1000xm5 noise cancelling earbuds,general_shopping
+lenovo legion 5 pro ryzen 7 rtx 4060,general_shopping
+140w pd 3.1 gan desktop charger 5 ports,general_shopping
+nothing phone 2 256gb white,general_shopping
+what is the difference between gan and silicon chargers?,general_shopping
+how much ram do I need for video editing on a laptop?,general_shopping
+is 20000mah power bank allowed on international flights?,general_shopping
+which phone has the best camera under $800?,general_shopping
+are open back headphones good for office work?,general_shopping
+how does active noise cancellation work in headphones?,general_shopping
+should I get 128gb or 256gb storage on an iphone?,comparison
+can a 65w usb-c charger power a macbook pro?,general_shopping
+what laptop specs are recommended for machine learning?,general_shopping
+does fast charging degrade smartphone battery health?,general_shopping
+macbook air vs dell xps for computer science students,comparison
+how to choose a power bank that can charge a laptop,general_shopping
+what is usb power delivery and why does it matter?,general_shopping
+which wireless headphones are most comfortable for long flights?,general_shopping
+is a mini pc powerful enough for daily coding and browsing?,general_shopping
+oled vs ips display for reading and programming,comparison
+how many times can a 20000mah power bank charge an iphone?,general_shopping
+why do gaming laptops get so hot under load?,general_shopping
+are refurbished iphones reliable to buy?,general_shopping
+what wattage charger do I need for fast charging samsung phones?,general_shopping
+best budget laptops for college students under $600,general_shopping
+over ear vs in ear headphones for noise isolation,comparison
+can I use a higher wattage charger safely with my phone?,general_shopping
+how long does a gaming pc stay relevant before upgrading?,general_shopping
+what does mah mean on a portable charger?,general_shopping
+should I wait for the next iphone or buy now?,general_shopping
+is 16gb ram enough for software development in 2026?,general_shopping
+which headphones have the best microphone for calls?,general_shopping
+why is my bluetooth headset lagging while watching videos?,general_shopping
+recommend a lightweight laptop with long battery life,general_shopping
+compare sony wh-1000xm5 and bose quietcomfort headphones,comparison
+what is the best power bank for camping and travel?,general_shopping
+do wireless chargers waste more electricity than wired ones?,general_shopping
+how to check if a usb-c cable supports 100w charging,general_shopping
+best noise cancelling headphones for studying,general_shopping
+is apple silicon better than intel for battery life?,general_shopping
+can bluetooth earbuds connect to two devices at once?,general_shopping
+what should I look for when buying a gaming laptop?,general_shopping
+difference between usb-c pd and quick charge 3.0,comparison
+are expensive gan chargers worth the extra money?,general_shopping
+iphone vs samsung,comparison
+laptop for coding,general_shopping
+usb-c pd meaning,general_shopping
+gan charger worth it,general_shopping
+phone battery tips,general_shopping
+pixel vs iphone camera,comparison
+macbook air vs pro,comparison
+how to extend phone battery life,general_shopping
+power bank for international flights,general_shopping
+oled vs amoled,comparison
+lcd vs oled for eyes,comparison
+ram vs storage difference,comparison
+how much ram for gaming,general_shopping
+8gb vs 16gb ram,comparison
+ddr4 vs ddr5,comparison
+nvme vs sata ssd,comparison
+is 256gb enough for a phone,general_shopping
+128gb enough for students,general_shopping
+laptop for video editing,general_shopping
+laptop for college students,general_shopping
+headphones for gym,general_shopping
+earbuds for small ears,general_shopping
+headphones for kids safe volume,general_shopping
+over ear vs in ear,comparison
+open back vs closed back headphones,comparison
+anc vs passive noise isolation,comparison
+ldac vs aac codec,comparison
+aptx meaning,general_shopping
+bluetooth range explained,general_shopping
+latency on wireless earbuds,general_shopping
+are wireless earbuds bad for health,general_shopping
+wireless charging slow,general_shopping
+qi2 vs magsafe,comparison
+magsafe explained,general_shopping
+gan charger meaning,general_shopping
+gan vs silicon charger,comparison
+how many watts for iphone fast charging,general_shopping
+20w vs 30w charger,comparison
+charger wattage too high safe,general_shopping
+can i use a laptop charger for my phone,general_shopping
+pd 3.0 vs pd 3.1,comparison
+pps charging explained,general_shopping
+super fast charging samsung explained,general_shopping
+usb-c cable types explained,general_shopping
+thunderbolt vs usb4,comparison
+mah vs wh,comparison
+power bank capacity vs real output,comparison
+how many charges from 10000mah,general_shopping
+power bank airline limit,general_shopping
+power bank lifespan,general_shopping
+leaving power bank plugged in,general_shopping
+power bank for camping,general_shopping
+solar power bank worth it,general_shopping
+gaming laptop vs desktop,comparison
+prebuilt vs custom pc,comparison
+mini pc for office work,general_shopping
+mini pc vs laptop,comparison
+desktop for streaming,general_shopping
+pc for machine learning,general_shopping
+gpu for deep learning,general_shopping
+rtx 4060 vs 4070,comparison
+rtx vs radeon,comparison
+intel vs amd laptop,comparison
+apple silicon vs intel,comparison
+m2 vs m3 macbook,comparison
+chromebook vs windows laptop,comparison
+laptop screen size for travel,general_shopping
+laptop weight for commuting,general_shopping
+laptop battery health tips,general_shopping
+laptop overheating fix,general_shopping
+laptop fan noise normal,general_shopping
+why is my phone charging slowly,general_shopping
+phone getting hot while charging,general_shopping
+battery percentage dropping fast,general_shopping
+android vs ios privacy,comparison
+android or iphone for elderly,comparison
+phone for seniors,general_shopping
+phone for photography,general_shopping
+phone with best battery life,general_shopping
+phone for gaming,general_shopping
+flagship vs midrange phone,comparison
+refurbished phone worth it,general_shopping
+foldable phone durability,general_shopping
+120hz vs 60hz phone,comparison
+5g worth it,general_shopping
+esim explained,general_shopping
+ip68 meaning,general_shopping
+water resistant vs waterproof,comparison
+screen protector needed,general_shopping
+phone case needed,general_shopping
+best laptop for engineering students,general_shopping
+best headphones for travel,general_shopping
+best charger for macbook air,general_shopping
+best power bank for iphone,general_shopping
+best gaming pc for beginners,general_shopping
+best phone under 300,general_shopping
+best earbuds for calls,general_shopping
+best laptop brand reliability,general_shopping
+top rated noise cancelling headphones,general_shopping
+recommend a laptop for my mom,general_shopping
+recommend earbuds for running,general_shopping
+suggest a phone for a teenager,general_shopping
+which phone should i buy,general_shopping
+which laptop for architecture,general_shopping
+which earbuds have best mic,general_shopping
+which charger is safe for iphone,general_shopping
+which power bank for macbook,general_shopping
+help me choose a laptop,general_shopping
+help choosing headphones,general_shopping
+pros and cons of gaming laptops,general_shopping
+pros and cons of foldable phones,general_shopping
+is a gaming laptop good for school,general_shopping
+are cheap chargers dangerous,general_shopping
+are refurbished laptops reliable,general_shopping
+does fast charging damage battery,general_shopping
+does wireless charging reduce battery life,general_shopping
+do i need a 4k laptop,general_shopping
+should i upgrade my phone,general_shopping
+when to replace laptop battery,general_shopping
+how long should a phone last,general_shopping
+how to choose a power bank,general_shopping
+how to pick a charger,general_shopping
+how to connect bluetooth headphones,general_shopping
+how to reset airpods,general_shopping
+what does mah mean,general_shopping
+what is a gan charger,general_shopping
+what is anc,general_shopping
+what is hdr,general_shopping
+what does tws mean,general_shopping
+do you have iphone 15 pro max?,specific_product
+show me macbook pro m3,specific_product
+cheap usb-c charger under $20,general_shopping
+do you have the galaxy s24?,specific_product
+do you sell anker chargers?,general_shopping
+do you carry sony headphones?,general_shopping
+have you got any gaming laptops?,general_shopping
+any iphone 13 available?,specific_product
+is the pixel 8a available?,specific_product
+is the macbook air m2 in stock,specific_product
+can i buy airpods max here?,specific_product
+can you show me dell laptops?,general_shopping
+could you show me jbl earbuds,general_shopping
+show me power banks,general_shopping
+show me 20000mah power banks,general_shopping
+show me gaming pcs under $1500,general_shopping
+show me the cheapest iphone,general_shopping
+show me samsung phones,general_shopping
+show me lenovo legion laptops,general_shopping
+show me ugreen chargers,general_shopping
+show me wireless chargers,general_shopping
+show me bose headphones,general_shopping
+list all asus laptops,general_shopping
+list phones under $400,general_shopping
+find me a 100w gan charger,general_shopping
+find a power bank with usb-c pd,general_shopping
+find hp pavilion laptops,general_shopping
+find oneplus 12,specific_product
+search for razer blade 15,general_shopping
+search galaxy buds 2 pro,specific_product
+looking for iphone 15 128gb,specific_product
+looking for a gaming pc with rtx 4070,general_shopping
+looking for anker 737 power bank,general_shopping
+looking for sony wf-1000xm4,specific_product
+looking for noise cancelling headphones,general_shopping
+looking for a cheap laptop,general_shopping
+looking for a mini pc,general_shopping
+i want a samsung galaxy z flip 5,specific_product
+i want to buy airpods pro,specific_product
+i want a 65w charger for my laptop,general_shopping
+i want headphones with anc,general_shopping
+i need a usb-c to lightning cable,general_shopping
+i need a new phone charger,general_shopping
+i need a 30000mah power bank,general_shopping
+i need a laptop under $600,general_shopping
+i'm looking for a macbook air 15 inch,specific_product
+im looking for beats fit pro,general_shopping
+need iphone 15 pro case,specific_product
+need a 140w usb-c charger,general_shopping
+get me the cheapest power bank,general_shopping
+give me laptops with 32gb ram,general_shopping
+let me see pixel 8 pro,specific_product
+let me see gaming headsets,general_shopping
+what iphones do you have?,general_shopping
+what laptops do you sell?,general_shopping
+what power banks do you have?,general_shopping
+what headphones are in stock?,general_shopping
+what samsung phones are available?,general_shopping
+which macbooks do you have in stock?,general_shopping
+are there any rtx 4090 pcs?,general_shopping
+are there any 45w samsung chargers?,general_shopping
+are airpods 3 available?,specific_product
+got any cheap earbuds?,general_shopping
+got iphone 14 pro?,specific_product
+anything from anker?,general_shopping
+anything under $50 in headphones?,general_shopping
+any deals on laptops?,general_shopping
+any discounts on iphone 15?,specific_product
+any sony headphones on sale?,general_shopping
+how much is the iphone 15?,specific_product
+how much is a macbook air m3?,specific_product
+how much does the galaxy s24 ultra cost,specific_product
+price of pixel 8,specific_product
+price of sony wh-1000xm4,specific_product
+price of anker 20000mah power bank,general_shopping
+iphone 15 price,specific_product
+galaxy s23 fe price,specific_product
+macbook pro 14 price,specific_product
+cheap phones under $200,general_shopping
+laptops under $800,general_shopping
+headphones under $100,general_shopping
+power bank under $25,general_shopping
+chargers under $15,general_shopping
+gaming laptop between $1000 and $1500,general_shopping
+phones between $300 and $500,general_shopping
+budget gaming pc,general_shopping
+budget android phone,general_shopping
+affordable wireless earbuds,general_shopping
+cheapest 65w charger,general_shopping
+most expensive gaming laptop,general_shopping
+newest iphone,general_shopping
+latest samsung galaxy,general_shopping
+new macbook pro,general_shopping
+iphone 15 pro max 256gb blue titanium,specific_product
+galaxy s24 ultra 512gb titanium black,specific_product
+macbook air m3 16gb 512gb,specific_product
+dell xps 13 i7 16gb,specific_product
+acer nitro 5 rtx 3050,general_shopping
+msi katana 15,general_shopping
+lenovo ideapad slim 5,specific_product
+hp spectre x360,specific_product
+surface laptop 5,specific_product
+galaxy tab,general_shopping
+sony wh-ch720n,specific_product
+sennheiser momentum 4,general_shopping
+anker soundcore liberty 4,general_shopping
+nothing ear 2,general_shopping
+jabra elite 85t,general_shopping
+apple 20w usb-c power adapter,general_shopping
+samsung 25w super fast charger,general_shopping
+ugreen nexode 100w,general_shopping
+belkin magsafe charger,general_shopping
+mophie power bank,general_shopping
+xiaomi 20000mah power bank,general_shopping
+baseus 65w power bank,general_shopping
+laptop,general_shopping
+laptops,general_shopping
+headphones,general_shopping
+power bank,general_shopping
+powerbank,general_shopping
+charger,general_shopping
+phones,general_shopping
+smartphone,general_shopping
+iphone,general_shopping
+samsung,general_shopping
+macbook,general_shopping
+gaming pc,general_shopping
+desktop pc,general_shopping
+mini pc,general_shopping
+gaming laptop,general_shopping
+wireless earbuds,general_shopping
+airpods,general_shopping
+headset,general_shopping
+earphones,general_shopping
+wall charger,general_shopping
+car charger,general_shopping
+wireless charger,general_shopping
+usb-c charger,general_shopping
+magsafe power bank,general_shopping
+portable charger,general_shopping
+usb-c cable,general_shopping
+lightning cable,general_shopping
+android phone,general_shopping
+ultrabook,general_shopping
+2-in-1 laptop,general_shopping
+workstation laptop,general_shopping
+all in one pc,general_shopping
+over-ear headphones,general_shopping
+bluetooth headphones,general_shopping
+noise cancelling earbuds,general_shopping
+gan charger,general_shopping
+3-in-1 wireless charger,general_shopping
+iphone 15,specific_product
+iphone 13 mini,specific_product
+galaxy s24,specific_product
+galaxy a15,specific_product
+pixel 7a,specific_product
+oneplus nord,specific_product
+redmi 13c,general_shopping
+oppo reno 11,general_shopping
+vivo v30,general_shopping
+realme 12 pro,general_shopping
+macbook pro m3 max,specific_product
+thinkpad t14,specific_product
+rog strix g16,specific_product
+legion 5 pro,general_shopping
+predator helios 16,general_shopping
+alienware m18,general_shopping
+omen 16,specific_product
+mac mini m2,general_shopping
+imac 24,general_shopping
+intel nuc,general_shopping
+beelink mini pc,general_shopping
+wh-1000xm5 black,specific_product
+wf-1000xm5,specific_product
+qc45,specific_product
+airpods pro 2nd gen,specific_product
+galaxy buds fe,specific_product
+soundcore q30,general_shopping
+anker 735 charger,general_shopping
+anker 313 power bank,general_shopping
+65w gan,general_shopping
+45w pd charger,general_shopping
+10000mah power bank,general_shopping
+20000mah 22.5w power bank,general_shopping
+usb-c pd 100w power bank,general_shopping
+iphne 15,general_shopping
+iphon 14 pro,general_shopping
+samsun galaxy s24,specific_product
+galxy s23,general_shopping
+pixle 8,general_shopping
+macbok pro,general_shopping
+mac book air,general_shopping
+lenvo legion,general_shopping
+del xps,general_shopping
+asus rogg,general_shopping
+hedphones,general_shopping
+headphons sony,general_shopping
+earbud,general_shopping
+airpod pro,general_shopping
+powerbank 20000,general_shopping
+power bnk anker,general_shopping
+chager usb c,general_shopping
+charjer 65w,general_shopping
+lapto gaming,general_shopping
+gamin pc,general_shopping
+sony wh1000xm5,specific_product
+wh1000xm4,specific_product
+usbc charger,general_shopping
+usb c 65w,general_shopping
+type c charger,general_shopping
+iphone15 pro,specific_product
+s24ultra,specific_product
+m3 macbook air,general_shopping
+rtx4070 laptop,specific_product
+galaxy s24 vs iphone 15,comparison
+pixel 8 vs galaxy s23,comparison
+iphone 15 vs 15 pro worth the upgrade,comparison
+macbook air m3 vs dell xps 13,comparison
+wh-1000xm5 vs bose qc ultra,comparison
+airpods pro 2 vs galaxy buds 2 pro,comparison
+anker 737 vs ugreen 100w,comparison
+rtx 4060 laptop good enough for 1440p,general_shopping
+is the iphone 15 worth it,specific_product
+is macbook air m2 still worth buying,specific_product
+is the galaxy s23 fe good,specific_product
+is the pixel 8a worth it over pixel 8,specific_product
+is sony wh-1000xm4 still good,specific_product
+is a 20000mah power bank allowed on planes,general_shopping
+is a 65w charger enough for a gaming laptop,general_shopping
+is 512gb enough for a laptop,general_shopping
+is it bad to use a 100w charger on a phone,general_shopping
+is $50 enough for decent earbuds,general_shopping
+is $700 enough for a gaming pc,general_shopping
+can my iphone use a samsung charger,general_shopping
+can i charge a macbook with a phone charger,general_shopping
+can airpods connect to android,general_shopping
+can a mini pc run games,general_shopping
+can i upgrade ram on macbook,general_shopping
+will a usb-c charger work with my laptop,general_shopping
+will 8gb ram be enough in 2025,general_shopping
+does the iphone 15 support 30w charging,specific_product
+does magsafe work with a case,general_shopping
+does the galaxy s24 come with a charger,specific_product
+does the pixel 8 have wireless charging,specific_product
+do i need a case for iphone 15 pro,specific_product
+do gaming laptops last long,general_shopping
+do earbuds cause ear infections,general_shopping
+do power banks lose charge when not used,general_shopping
+why is my power bank not charging my phone,general_shopping
+why do airpods disconnect,general_shopping
+why does my phone battery drain overnight,general_shopping
+why is my laptop so slow,general_shopping
+why are gaming laptops so heavy,general_shopping
+how do noise cancelling headphones work,general_shopping
+how does gan technology work,general_shopping
+how does wireless charging work,general_shopping
+how do i check battery health on iphone,general_shopping
+how to calibrate laptop battery,general_shopping
+how to choose headphones for music production,general_shopping
+how to tell if a charger is fake,general_shopping
+how much should i spend on a laptop,general_shopping
+how much battery does anc use,general_shopping
+how many years do airpods last,general_shopping
+how long to charge a 20000mah power bank,general_shopping
+what is the best laptop for a programmer on a budget,general_shopping
+what laptop specs do i need for data science,general_shopping
+what phone has the best camera under $500,general_shopping
+what earbuds are good for sleeping,general_shopping
+what power bank can charge a macbook pro,general_shopping
+what does 65w mean on a charger,general_shopping
+what is the difference between pd and pps,general_shopping
+what is thermal throttling,general_shopping
+what is a good refresh rate for a gaming laptop,general_shopping
+what is the best budget gaming pc build,general_shopping
+which is better ssd or emmc,comparison
+which is better for students ipad or laptop,comparison
+which is better anker or baseus,comparison
+which headphones have the best noise cancelling,general_shopping
+which charger does iphone 15 need,general_shopping
+which gaming laptop has the best cooling,general_shopping
+should i buy iphone 15 or wait for 16,comparison
+should i buy a refurbished macbook,general_shopping
+should i get airpods or galaxy buds for android,comparison
+should i get 16gb or 32gb for video editing,comparison
+worth upgrading from iphone 12 to 15,specific_product
+worth buying a gaming pc in 2024,general_shopping
+good laptop for graphic design,general_shopping
+good earbuds for working out,general_shopping
+good phone for battery life,general_shopping
+good power bank for travel,general_shopping
+safe to leave laptop plugged in all the time,general_shopping
+safe to use phone in the rain,general_shopping
+tips for buying a used phone,general_shopping
+things to check before buying a laptop,general_shopping
+explain usb-c power delivery,general_shopping
+explain the difference between i5 and ryzen 5,general_shopping
+compare macbook air and surface laptop,comparison
+compare pixel and samsung cameras,comparison
+comparison of budget earbuds,general_shopping
+difference between airpods 3 and airpods pro,comparison
+differences between gaming and office laptops,comparison
+advantages of oled laptops,general_shopping
+disadvantages of wireless earbuds,general_shopping
+battery life of macbook air m3,specific_product
+lifespan of a lithium ion battery,general_shopping
+recommended laptop specs for students,general_shopping
+recomend a gaming laptop,general_shopping
+whats the best phone rn,general_shopping
+wich laptop is good for coding,general_shopping
+shoud i buy airpods,general_shopping
+diffrence between oled and lcd,general_shopping
+hw to clean laptop keyboard,general_shopping

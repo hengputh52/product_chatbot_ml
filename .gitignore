@@ -21,4 +21,10 @@ models/*
 !models/intent_classifier_svm_20261217T065306Z.json
 !models/intent_classifier_svm_20261216T134116Z.joblib
 !models/intent_classifier_svm_20261216T134116Z.json
+!models/chat_scope_latest.json
+!models/chat_scope_svm_20261222T163426Z.joblib
+!models/chat_scope_svm_20261222T163426Z.json
+!models/relevance_reranker_latest.json
+!models/relevance_reranker_gradient_boosting_20261222T164725Z.joblib
+!models/relevance_reranker_gradient_boosting_20261222T164725Z.json
 logs/

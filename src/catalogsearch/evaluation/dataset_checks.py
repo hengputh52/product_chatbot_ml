@@ -46,7 +46,11 @@ def _training_queries(paths: tuple[Path, ...]) -> set[str]:
 
 def find_leakage(
     benchmark: list[dict[str, Any]],
-    training_paths: tuple[Path, ...] = (config.INTENT_QUERIES_PATH, HARD_QUERIES_PATH),
+    training_paths: tuple[Path, ...] = (
+        config.INTENT_QUERIES_PATH,
+        HARD_QUERIES_PATH,
+        config.CHAT_SCOPE_QUERIES_PATH,
+    ),
 ) -> list[str]:
     """Benchmark queries whose normalized text also appears in any training/dev query file."""
     train = _training_queries(training_paths)
@@ -159,6 +163,25 @@ def validate_intent_dataset(path: Path) -> list[str]:
     return errors
 
 
+def validate_chat_scope_dataset(path: Path = config.CHAT_SCOPE_QUERIES_PATH) -> list[str]:
+    """Read-only schema & class-coverage check of the 6-class ``chat_scope_queries.csv`` file."""
+    if not Path(path).exists():
+        return [f"{Path(path).name}: file not found"]
+    df = pd.read_csv(path)
+    if list(df.columns[:2]) != ["query", "label"]:
+        return [f"{Path(path).name}: expected columns 'query,label', got {list(df.columns)}"]
+    errors: list[str] = []
+    bad = sorted(set(df["label"].astype(str)) - set(config.CHAT_SCOPE_LABELS))
+    if bad:
+        errors.append(f"{Path(path).name}: invalid labels {bad}")
+    missing_classes = sorted(set(config.CHAT_SCOPE_LABELS) - set(df["label"].astype(str)))
+    if missing_classes:
+        errors.append(f"{Path(path).name}: missing classes {missing_classes}")
+    if df["query"].isna().any() or (df["query"].astype(str).str.strip() == "").any():
+        errors.append(f"{Path(path).name}: empty queries")
+    return errors
+
+
 def run_all_checks(
     benchmark_path: Path = config.BENCHMARK_QUERIES_PATH,
     qrels_path: Path = config.RELEVANCE_JUDGMENTS_PATH,
@@ -181,6 +204,8 @@ def run_all_checks(
     errors += validate_relevance_judgments(pd.read_csv(qrels_path), catalog)
     errors += validate_intent_dataset(config.INTENT_QUERIES_PATH)
     errors += validate_intent_dataset(HARD_QUERIES_PATH)
+    if config.CHAT_SCOPE_QUERIES_PATH.exists():
+        errors += validate_chat_scope_dataset(config.CHAT_SCOPE_QUERIES_PATH)
     return errors
 
 
